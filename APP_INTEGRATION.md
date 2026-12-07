@@ -20,7 +20,7 @@ HTTP 任务保存在 App 提供的工作目录下的 `rust-http-tasks.json`。�
 
 ## GitHub Actions 产物
 
-推送到 `main` 或 `master`、发起 PR，或手动运行 **Build Rust wrapper** 后，每个构建目标都上传一个压缩包。包内的 `dist/` 路径和库名匹配现有 App 的原生库安装脚本。
+在 GitHub Actions 中手动运行 **Build Rust wrapper** 后，每个构建目标都上传一个压缩包。包内的 `dist/` 路径和库名匹配现有 App 的原生库安装脚本。
 
 - macOS、Windows、Linux 和 Android 提供动态库。
 - iOS 提供真机和模拟器静态库，供 Xcode 链接进 Runner。最终链接若缺少系统框架，使用 `cargo rustc --release --target <目标> --lib -- --print native-static-libs` 查看该产物需要的原生链接参数。
