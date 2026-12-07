@@ -20,7 +20,7 @@ HTTP 任务保存在 App 提供的工作目录下的 `rust-http-tasks.json`。�
 
 ## GitHub Actions 产物
 
-在 GitHub Actions 中手动运行 **Build Rust wrapper**，填写版本号，例如 `0.1.0`。九个构建目标全部成功后，workflow 会发布 `wrapper-v0.1.0`。发布包按 App 脚本约定命名，库文件位于归档根目录。每次发布使用一个新版本号。
+在 GitHub Actions 中手动运行 **Build Rust wrapper**。Release 版本由仓库根目录的 `VERSION` 文件指定。例如 `VERSION` 为 `0.1.0` 时，九个构建目标全部成功后会发布 `wrapper-v0.1.0`。发布包按 App 脚本约定命名，库文件位于归档根目录。下次发布前更新并提交 `VERSION`。
 
 - macOS、Windows、Linux 和 Android 提供动态库。
 - iOS 提供真机和模拟器静态库，供 Xcode 链接进 Runner。
