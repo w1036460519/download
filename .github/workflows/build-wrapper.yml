@@ -1,0 +1,88 @@
+name: Build Rust wrapper
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macos-universal, os: macos-latest, targets: "aarch64-apple-darwin x86_64-apple-darwin", source: libdownload.dylib, output: download-macos-universal.dylib }
+          - { name: ios-arm64, os: macos-latest, targets: aarch64-apple-ios, source: libdownload.a, output: download-ios-arm64.a }
+          - { name: ios-simulator-universal, os: macos-latest, targets: "aarch64-apple-ios-sim x86_64-apple-ios", source: libdownload.a, output: download-ios-simulator-universal.a }
+          - { name: android-arm64, os: ubuntu-latest, targets: aarch64-linux-android, source: libdownload.so, output: download-android-arm64.so }
+          - { name: android-x64, os: ubuntu-latest, targets: x86_64-linux-android, source: libdownload.so, output: download-android-x64.so }
+          - { name: linux-x64, os: ubuntu-latest, targets: x86_64-unknown-linux-gnu, source: libdownload.so, output: download-linux-x64.so }
+          - { name: linux-arm64, os: ubuntu-24.04-arm, targets: aarch64-unknown-linux-gnu, source: libdownload.so, output: download-linux-arm64.so }
+          - { name: windows-x64, os: windows-2022, targets: x86_64-pc-windows-msvc, source: download.dll, output: download-windows-x64.dll, msvc: amd64 }
+          - { name: windows-arm64, os: windows-2022, targets: aarch64-pc-windows-msvc, source: download.dll, output: download-windows-arm64.dll, msvc: amd64_arm64 }
+    runs-on: ${{ matrix.os }}
+    env:
+      TARGETS: ${{ matrix.targets }}
+      SOURCE: ${{ matrix.source }}
+      OUTPUT: ${{ matrix.output }}
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+      IPHONEOS_DEPLOYMENT_TARGET: "16.3"
+    steps:
+      - uses: actions/checkout@v5
+      - name: Prepare MSVC
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.msvc }}
+      - name: Install Rust targets
+        shell: bash
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup show active-toolchain
+          for target in $TARGETS; do
+            rustup target add "$target"
+          done
+      - name: Test host
+        if: matrix.name == 'linux-x64'
+        run: cargo test --locked
+      - name: Build and package
+        shell: bash
+        run: |
+          set -euo pipefail
+          files=()
+          for target in $TARGETS; do
+            case "$target" in
+              *-linux-android)
+                ndk="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+                toolchain="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+                cc="$toolchain/${target}28-clang"
+                cxx="$toolchain/${target}28-clang++"
+                test -x "$cc"
+                cargo_target=$(printf '%s' "$target" | tr '[:lower:]-' '[:upper:]_')
+                env "CARGO_TARGET_${cargo_target}_LINKER=$cc" CC="$cc" CXX="$cxx" AR="$toolchain/llvm-ar" \
+                  cargo rustc --release --locked --lib --target "$target" -- -C "link-arg=-Wl,-soname,$OUTPUT"
+                ;;
+              *) cargo build --release --locked --lib --target "$target" ;;
+            esac
+            files+=("target/$target/release/$SOURCE")
+          done
+          mkdir -p dist
+          if (( ${#files[@]} > 1 )); then
+            xcrun lipo -create "${files[@]}" -output "dist/$OUTPUT"
+          else
+            cp "${files[0]}" "dist/$OUTPUT"
+          fi
+          if [[ "$OUTPUT" == *.dylib ]]; then
+            install_name_tool -id "@rpath/$OUTPUT" "dist/$OUTPUT"
+            codesign --force --sign - "dist/$OUTPUT"
+          fi
+          tar -czf "$OUTPUT.tar.gz" "dist/$OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wrapper-${{ matrix.name }}
+          path: ${{ matrix.output }}.tar.gz
+          if-no-files-found: error
