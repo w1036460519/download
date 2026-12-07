@@ -19,7 +19,7 @@ jobs:
           - { name: android-x64, os: ubuntu-latest, targets: x86_64-linux-android, source: libdownload.so, output: download-android-x64.so }
           - { name: linux-x64, os: ubuntu-latest, targets: x86_64-unknown-linux-gnu, source: libdownload.so, output: download-linux-x64.so }
           - { name: linux-arm64, os: ubuntu-24.04-arm, targets: aarch64-unknown-linux-gnu, source: libdownload.so, output: download-linux-arm64.so }
-          - { name: windows-x64, os: windows-2022, targets: x86_64-pc-windows-msvc, source: download.dll, output: download-windows-x64.dll, msvc: amd64 }
+          - { name: windows-x64, os: windows-latest, targets: x86_64-pc-windows-msvc, source: download.dll, output: download-windows-x64.dll, msvc: amd64 }
           - { name: windows-arm64, os: windows-11-arm, targets: aarch64-pc-windows-msvc, source: download.dll, output: download-windows-arm64.dll, msvc: arm64 }
     runs-on: ${{ matrix.os }}
     env:
@@ -29,7 +29,7 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: "14.0"
       IPHONEOS_DEPLOYMENT_TARGET: "16.3"
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Prepare MSVC
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
@@ -39,8 +39,8 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          rustup toolchain install 1.100.1 --profile minimal
-          rustup show active-toolchain
+          rustup toolchain install stable --profile minimal
+          rustc --version
           for target in $TARGETS; do
             rustup target add "$target"
           done
@@ -63,8 +63,9 @@ jobs:
           $cargoTarget = $env:TARGETS.ToUpperInvariant().Replace('-', '_')
           Set-Item -Path "Env:CARGO_TARGET_${cargoTarget}_LINKER" -Value $linker
           Write-Host "MSVC linker: $linker"
-          $toolchain = "1.100.1-$env:TARGETS"
+          $toolchain = "stable-$env:TARGETS"
           rustup toolchain install $toolchain --profile minimal
+          rustc "+$toolchain" --version
           cargo "+$toolchain" build --release --locked --lib --target $env:TARGETS
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item "target/$env:TARGETS/release/$env:SOURCE" "dist/$env:OUTPUT"
@@ -102,7 +103,7 @@ jobs:
             codesign --force --sign - "dist/$OUTPUT"
           fi
           tar -czf "$OUTPUT.tar.gz" -C dist "$OUTPUT"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: wrapper-${{ matrix.name }}
           path: ${{ matrix.output }}.tar.gz
@@ -117,8 +118,8 @@ jobs:
       group: wrapper-release
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           pattern: wrapper-*
           path: artifacts
