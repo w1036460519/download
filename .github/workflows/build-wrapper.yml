@@ -2,6 +2,11 @@ name: Build Rust wrapper
 
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: Release version, for example 0.1.0
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -68,7 +73,7 @@ jobs:
           cargo "+$toolchain" build --release --locked --lib --target $env:TARGETS
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item "target/$env:TARGETS/release/$env:SOURCE" "dist/$env:OUTPUT"
-          tar.exe -czf "$env:OUTPUT.tar.gz" "dist/$env:OUTPUT"
+          tar.exe -czf "$env:OUTPUT.tar.gz" -C dist "$env:OUTPUT"
       - name: Build and package
         if: runner.os != 'Windows'
         shell: bash
@@ -101,9 +106,54 @@ jobs:
             install_name_tool -id "@rpath/$OUTPUT" "dist/$OUTPUT"
             codesign --force --sign - "dist/$OUTPUT"
           fi
-          tar -czf "$OUTPUT.tar.gz" "dist/$OUTPUT"
+          tar -czf "$OUTPUT.tar.gz" -C dist "$OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
           name: wrapper-${{ matrix.name }}
           path: ${{ matrix.output }}.tar.gz
           if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: wrapper-release-${{ inputs.version }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wrapper-*
+          path: artifacts
+      - name: Publish wrapper release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Use a version like 0.1.0"
+            exit 1
+          fi
+          tag="wrapper-v$VERSION"
+          mkdir -p release
+          assets=()
+          for target in macos-universal ios-arm64 ios-simulator-universal android-arm64 android-x64 linux-x64 linux-arm64 windows-x64 windows-arm64; do
+            case "$target" in
+              macos-*) ext=dylib ;;
+              ios-*) ext=a ;;
+              windows-*) ext=dll ;;
+              *) ext=so ;;
+            esac
+            lib="download-$target.$ext"
+            archive="artifacts/wrapper-$target/$lib.tar.gz"
+            tar -tzf "$archive" | grep -Fx "$lib" > /dev/null
+            asset="release/$tag-$target.tar.gz"
+            cp "$archive" "$asset"
+            assets+=("$asset")
+          done
+          gh release create "$tag" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "$tag" --notes "Rust HTTP wrapper build for $GITHUB_SHA." --draft
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false

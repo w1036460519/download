@@ -20,11 +20,18 @@ HTTP 任务保存在 App 提供的工作目录下的 `rust-http-tasks.json`。�
 
 ## GitHub Actions 产物
 
-在 GitHub Actions 中手动运行 **Build Rust wrapper** 后，每个构建目标都上传一个压缩包。包内的 `dist/` 路径和库名匹配现有 App 的原生库安装脚本。
+在 GitHub Actions 中手动运行 **Build Rust wrapper**，填写版本号，例如 `0.1.0`。九个构建目标全部成功后，workflow 会发布 `wrapper-v0.1.0`。发布包按 App 脚本约定命名，库文件位于归档根目录。每次发布使用一个新版本号。
 
 - macOS、Windows、Linux 和 Android 提供动态库。
-- iOS 提供真机和模拟器静态库，供 Xcode 链接进 Runner。最终链接若缺少系统框架，使用 `cargo rustc --release --target <目标> --lib -- --print native-static-libs` 查看该产物需要的原生链接参数。
-- Actions 上传的是构建附件，可以解包后按 App 安装脚本的目标目录放置。GitHub Release 分发可在五端联调后再启用。
+- iOS 提供真机和模拟器静态库，供 Xcode 链接进 Runner。
+
+在 Flutter 项目根目录拉取指定 Rust wrapper：
+
+```sh
+WRAPPER_REPO=w1036460519/download python3 scripts/fetch_native_libs.py --platform macos --tag wrapper-v0.1.0
+```
+
+把 `macos` 改成 `all` 可同步所有平台。
 
 ## 当前支持范围
 
