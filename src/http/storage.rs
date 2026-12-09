@@ -12,6 +12,7 @@ use super::DownloadError;
 // 同一文件的 seek 与 write 必须持有同一把锁。
 pub(super) type SharedFile = Arc<Mutex<File>>;
 
+/// 在阻塞线程打开或创建目标文件，按需清空已有内容。
 pub(super) async fn open_file(path: PathBuf, truncate: bool) -> Result<SharedFile, DownloadError> {
     let file = tokio::task::spawn_blocking(move || {
         OpenOptions::new()
@@ -24,12 +25,13 @@ pub(super) async fn open_file(path: PathBuf, truncate: bool) -> Result<SharedFil
     Ok(Arc::new(Mutex::new(file)))
 }
 
+/// 在阻塞线程同步文件内容和元数据，供完成或暂停时确认写入结果。
 pub(super) async fn sync_file(file: SharedFile) -> Result<(), DownloadError> {
     tokio::task::spawn_blocking(move || file.lock().expect("输出文件锁").sync_all()).await??;
     Ok(())
 }
 
-// 在阻塞线程写盘，调用方等这块写完再读取下一块正文。
+/// 在阻塞线程写盘，调用方等这块写完再读取下一块正文。
 pub(super) async fn write_at(
     file: &SharedFile,
     position: u64,

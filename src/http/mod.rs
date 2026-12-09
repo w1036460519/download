@@ -1,6 +1,7 @@
 //! HTTP 下载引擎。调用方分配目标路径，并在上一轮结束后启动续传。
 
 mod protocol;
+mod slots;
 mod storage;
 mod types;
 
@@ -25,6 +26,7 @@ pub use types::{Checkpoint, Download, DownloadError, Metadata, Outcome};
 
 use self::{
     protocol::{content_range, identity},
+    slots::DownloadSlots,
     storage::{SharedFile, open_file, sync_file, write_at},
 };
 
@@ -33,13 +35,12 @@ const MIN_PART: u64 = 4 * 1024 * 1024;
 /// 克隆引擎会共享客户端、并发额度和令牌桶。
 #[derive(Clone)]
 pub struct HttpEngine {
-    client: Client,
-    slots: Option<Arc<Semaphore>>, // 一个下载任务占一个名额。
-    requests: Arc<Semaphore>,      // 探测和分片请求共用全局连接请求额度。
-    bucket: Arc<Mutex<Bucket>>,
-    written: Option<Arc<AtomicU64>>,
-    parts: usize,
-    retries: u32,
+    client: Client,                  // HTTP 客户端。
+    slots: Arc<DownloadSlots>,       // 同时下载任务额度。
+    requests: Arc<Semaphore>,        // 探测、整文件和分片请求共用的并发额度。
+    bucket: Arc<Mutex<Bucket>>,      // 所有下载任务共享的限速令牌桶。
+    written: Option<Arc<AtomicU64>>, // 当前任务已写入文件的字节数，供任务管理器读取进度。
+    retries: u32,                    // 单个分片首次请求失败后的最大重试次数。
 }
 
 // 余额允许为负，已经收到的正文会计入欠额。
@@ -50,6 +51,7 @@ struct Bucket {
 }
 
 impl Bucket {
+    /// 按经过的时间补充令牌，并把可积累的令牌限制在桶容量以内。
     fn refill(&mut self) {
         let elapsed = self.updated.elapsed().as_secs_f64();
         self.updated = Instant::now();
@@ -59,28 +61,38 @@ impl Bucket {
 }
 
 impl HttpEngine {
+    /// 当前尚未启动任务传输。删除时可清理已登记的 HTTP 目标文件。
+    pub(crate) fn control_task(
+        &self,
+        action: crate::task::EngineControl,
+        path: Option<&std::path::Path>,
+    ) -> std::io::Result<()> {
+        if let crate::task::EngineControl::Delete { delete_files: true } = action
+            && let Some(path) = path
+        {
+            match std::fs::remove_file(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    /// 创建引擎并分别设置下载任务数和请求数。下载任务数为零时不限。
     pub fn new(max_downloads: usize, max_requests: usize) -> Result<Self, DownloadError> {
-        Self::build(Some(max_downloads), max_requests)
-    }
-
-    pub(crate) fn managed(max_requests: usize) -> Result<Self, DownloadError> {
-        Self::build(None, max_requests)
-    }
-
-    fn build(max_downloads: Option<usize>, max_requests: usize) -> Result<Self, DownloadError> {
         // 使用随库发布的公共根证书，避免 Android 依赖宿主注入 JNI。
-        #[allow(deprecated)] // ring 不提供后量子算法，当前用于常规 HTTPS 兼容。
-        let provider = rustls::crypto::ring::default_provider();
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
         let roots =
             rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         let tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
             .with_safe_default_protocol_versions()
-            .expect("ring 支持默认 TLS 版本")
+            .expect("AWS-LC 支持默认 TLS 版本")
             .with_root_certificates(roots)
             .with_no_client_auth();
         let client = Client::builder()
             .tls_backend_preconfigured(tls)
-            .connect_timeout(Duration::from_secs(30))
+            .connect_timeout(Duration::from_secs(60))
             .read_timeout(Duration::from_secs(120))
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
                 if attempt.previous().len() >= 10
@@ -95,10 +107,8 @@ impl HttpEngine {
         Ok(Self {
             client,
             written: None,
-            parts: 10,
             retries: 2,
-            slots: max_downloads
-                .map(|limit| Arc::new(Semaphore::new(limit.clamp(1, Semaphore::MAX_PERMITS)))),
+            slots: Arc::new(DownloadSlots::new(max_downloads)),
             requests: Arc::new(Semaphore::new(
                 max_requests.clamp(1, Semaphore::MAX_PERMITS),
             )),
@@ -108,6 +118,11 @@ impl HttpEngine {
                 updated: Instant::now(),
             })),
         })
+    }
+
+    /// 更新本引擎的并发上限。降低上限时，进行中的任务继续运行。
+    pub(crate) fn set_max_downloads(&self, max_downloads: usize) {
+        self.slots.set_limit(max_downloads);
     }
 
     /// 以字节每秒设置所有 HTTP 分片的共享限速。零表示不限速。
@@ -120,6 +135,7 @@ impl HttpEngine {
         bucket.rate = bytes_per_second;
     }
 
+    /// 为已写入的数据扣减令牌，余额补平后才继续读取下一块。
     async fn throttle(
         &self,
         bytes: usize,
@@ -128,17 +144,20 @@ impl HttpEngine {
         let mut charge = bytes;
         loop {
             {
+                // 锁被占用时会阻塞当前线程，无内置超时。锁中毒时 expect 会触发 panic。
                 let mut bucket = self.bucket.lock().expect("令牌桶锁");
                 if bucket.rate == 0 {
                     return Ok(());
                 }
                 bucket.refill();
                 bucket.balance -= charge as f64;
+                // 同一块数据只扣一次，之后只补充令牌并检查余额。
                 charge = 0;
                 if bucket.balance >= 0.0 {
                     return Ok(());
                 }
             }
+            // 离开上面的作用域后锁已释放。取消时立即退出，否则 200 毫秒后重查余额。
             tokio::select! {
                 _ = cancel.cancelled() => return Err(DownloadError::Cancelled),
                 _ = tokio::time::sleep(Duration::from_millis(200)) => {}
@@ -146,18 +165,59 @@ impl HttpEngine {
         }
     }
 
-    pub(crate) fn tracking(&self, written: Arc<AtomicU64>, parts: usize, retries: u32) -> Self {
+    /// 为单个任务绑定进度计数、分片数和重试次数，共用原引擎的请求额度和限速。
+    #[allow(dead_code)] // 接入任务调度后用于跟踪写盘进度。
+    pub(crate) fn tracking(&self, written: Arc<AtomicU64>, retries: u32) -> Self {
         let mut engine = self.clone();
         engine.written = Some(written);
-        engine.parts = parts.clamp(1, 10);
         engine.retries = retries;
         engine
     }
 
+    /// 重置当前任务的已写入字节数，续传时以已有分片的字节数为起点。
     fn set_written(&self, bytes: u64) {
         if let Some(written) = &self.written {
             written.store(bytes, Ordering::Relaxed);
         }
+    }
+
+    /// 使用已保留的目标路径执行任务，将落盘结果写回任务文件的分片。
+    #[allow(dead_code)] // 调度接入后调用。
+    pub(crate) async fn download_task(
+        &self,
+        task: &mut crate::manager::task::Task,
+        cancel: CancellationToken,
+    ) -> Result<(), DownloadError> {
+        use crate::manager::task::Status;
+
+        let file = task
+            .files
+            .first()
+            .ok_or(DownloadError::InvalidResponse("HTTP 任务尚未解析文件"))?;
+        let job = Download {
+            url: Url::parse(&task.task_id)
+                .map_err(|_| DownloadError::InvalidResponse("无效 HTTP 下载地址"))?,
+            path: task
+                .file_path(file)
+                .ok_or(DownloadError::InvalidResponse("HTTP 任务尚未保留保存路径"))?,
+            checkpoint: task.http_checkpoint(),
+        };
+        match self.download(job, cancel).await? {
+            Outcome::Completed { bytes } => {
+                task.status = Status::Completed;
+                task.total_size = Some(bytes);
+                task.update_http_segments(None);
+            }
+            Outcome::Paused { checkpoint } => {
+                task.status = Status::Paused;
+                if let Some(checkpoint) = &checkpoint {
+                    task.total_size = Some(checkpoint.size);
+                }
+                task.update_http_segments(checkpoint.as_ref());
+            }
+        }
+        task.total_done = task.http_total_done();
+        Ok(())
     }
 
     /// 同一路径的启动、暂停和删除由调用方串行化。
@@ -173,15 +233,13 @@ impl HttpEngine {
         }
     }
 
+    /// 探测服务端能力，选择分片或顺序下载，必要时退回整文件请求。
     async fn download_inner(
         &self,
         job: Download,
         cancel: &CancellationToken,
     ) -> Result<Outcome, DownloadError> {
-        let _slot = match &self.slots {
-            Some(slots) => Some(permit(slots, cancel).await?),
-            None => None,
-        };
+        let _slot = self.slots.acquire(cancel).await?;
         let probe_permit = permit(&self.requests, cancel).await?;
         let (meta, response) = self.inspect(job.url.clone(), cancel).await?;
         if let (true, Some(size), Some(etag)) = (meta.supports_range, meta.size, meta.etag) {
@@ -209,6 +267,7 @@ impl HttpEngine {
         self.sequential(&job.path, Some(response), cancel).await
     }
 
+    /// 清空目标文件并顺序写入正文。空响应表示创建空文件，暂停时不生成续传记录。
     async fn sequential(
         &self,
         path: &PathBuf,
@@ -246,7 +305,7 @@ impl HttpEngine {
         }
     }
 
-    // 分片退出后统一同步文件，确保暂停返回的记录可以安全复用。
+    /// 分片退出后统一同步文件，确保暂停返回的记录可以安全复用。
     async fn ranged(
         &self,
         job: &Download,
@@ -277,10 +336,10 @@ impl HttpEngine {
         }
         let file = open_file(job.path.clone(), completed.is_empty()).await?;
         self.set_written(completed.iter().map(|range| range.end - range.start).sum());
-        let missing = missing_ranges(size, &completed, self.parts);
+        let missing = missing_ranges(size, &completed, DEFAULT_PARTS);
         let workers_cancel = cancel.child_token();
         let mut workers = JoinSet::new();
-        let part_slots = Arc::new(Semaphore::new(self.parts));
+        let part_slots = Arc::new(Semaphore::new(DEFAULT_PARTS));
         for range in missing {
             let (engine, url, etag, file, token) = (
                 self.clone(),
@@ -356,6 +415,7 @@ impl HttpEngine {
         })
     }
 
+    /// 下载单个分片。可重试错误从已写入偏移继续，返回 false 表示需要改为顺序下载。
     async fn fetch_range(
         &self,
         url: Url,
@@ -406,6 +466,7 @@ impl HttpEngine {
         unreachable!("循环必须返回结果")
     }
 
+    /// 逐块读取并写入正文，更新已写入进度，再按共享速率等待。
     async fn copy_body(
         &self,
         mut response: Response,
@@ -443,6 +504,7 @@ impl HttpEngine {
     }
 }
 
+/// 等待取得并发名额，取消优先于获取名额。
 async fn permit<'a>(
     semaphore: &'a Semaphore,
     cancel: &CancellationToken,
@@ -455,6 +517,9 @@ async fn permit<'a>(
 }
 
 // 从总范围中扣除已同步区间，再将缺口分为可调度的请求。
+/// 从已排序的完成区间中计算缺失区间，并按分片大小拆分。
+const DEFAULT_PARTS: usize = 10;
+
 fn missing_ranges(size: u64, completed: &[Range<u64>], parts: usize) -> Vec<Range<u64>> {
     let chunk = size.div_ceil(parts as u64).max(MIN_PART);
     let mut missing = Vec::new();

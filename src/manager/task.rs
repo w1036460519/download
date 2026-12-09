@@ -1,0 +1,341 @@
+//! 任务元数据、运行路径和 App 快照。
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use super::{Config, now, valid_relative};
+use crate::{
+    http::Checkpoint,
+    task::{
+        Protocol, SegmentStatus, TaskExtents, TaskFfi, TaskFile, TaskFileFfi, TaskParams, cover,
+    },
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Status {
+    Downloading,
+    Paused,
+    Completed,
+    Error,
+    Queued,
+    Resolving,
+    Deleting,
+}
+
+impl Status {
+    /// 转换为 App 使用的任务状态编号。
+    pub(crate) fn code(self) -> u8 {
+        match self {
+            Self::Downloading => 0,
+            Self::Paused => 1,
+            Self::Completed => 2,
+            Self::Error => 3,
+            Self::Queued => 4,
+            Self::Resolving => 5,
+            Self::Deleting => 8,
+        }
+    }
+}
+
+/// SQLite 中 torrent_path 保存的相对定位信息。
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct TorrentLocation {
+    /// Documents 在 App 路径映射中的键。
+    sandbox_torrent_path: String,
+    /// 固定种子目录 torrent。
+    wrapper_path: String,
+    /// 归档的种子文件名，格式为 <infohash>.torrent。
+    file_path: String,
+}
+
+impl TorrentLocation {
+    pub(crate) fn new(infohash: &str) -> Self {
+        Self {
+            sandbox_torrent_path: "document".into(),
+            wrapper_path: "torrent".into(),
+            file_path: format!("{infohash}.torrent"),
+        }
+    }
+
+    /// 把持久化路径定位到当前 Documents，拒绝不合法的组合。
+    pub(crate) fn resolve(&self, config: &Config) -> Option<PathBuf> {
+        if self.sandbox_torrent_path != "document"
+            || self.wrapper_path != "torrent"
+            || !self
+                .file_path
+                .strip_suffix(".torrent")
+                .is_some_and(super::is_infohash)
+        {
+            return None;
+        }
+        Some(
+            config
+                .documents_dir()?
+                .join(&self.wrapper_path)
+                .join(&self.file_path),
+        )
+    }
+}
+
+/// 内存任务。实际路径从 App 映射解析，数据库只保存原始路径键。
+#[derive(Clone)]
+pub(crate) struct Task {
+    /// 对外任务标识，HTTP 为原始 URL，BT 为 info hash。
+    pub(crate) task_id: String,
+    /// 下载协议。
+    pub(crate) protocol: Protocol,
+    /// BT 原始磁力链接。
+    pub(crate) magnet_url: Option<String>,
+    /// 种子副本的持久化位置。
+    pub(crate) torrent_path: Option<TorrentLocation>,
+    /// 解析到当前 Documents 的种子绝对路径，仅用于运行和快照。
+    pub(crate) resolved_torrent_path: Option<PathBuf>,
+    /// App 路径映射键，默认使用 document。
+    pub(crate) sandbox_save_path: String,
+    /// 重名时实际创建的包装目录。
+    pub(crate) wrapper_path: Option<PathBuf>,
+    /// 按原始文件索引保存的任务文件。
+    pub(crate) files: Vec<TaskFile>,
+    /// 协议专用恢复数据，与文件检查点同一事务保存。
+    pub(crate) extents: TaskExtents,
+    /// 按进度记录的下载和上传速率集合。
+    pub(crate) download_rate_history: Vec<f64>,
+    pub(crate) upload_rate_history: Vec<f64>,
+    /// 历史最大上传速率。
+    pub(crate) max_upload_rate: Option<f64>,
+    /// 创建任务的客户端标识，用于隔离任务和调度。
+    pub(crate) client_id: String,
+    /// 解析后的任务目录，含重名包装目录。
+    pub(crate) directory: PathBuf,
+    /// 展示名称，目标路径确定后使用实际文件名。
+    pub(crate) name: String,
+    /// 当前任务状态，供调度和 App 展示。
+    pub(crate) status: Status,
+    /// 创建时间，Unix 毫秒时间戳，用于排队排序。
+    pub(crate) created_at: u64,
+    /// 最近一次对外更新时间，单位为 Unix 毫秒。
+    pub(crate) modified_at: u64,
+    /// 完成时间，单位为 Unix 毫秒，初始值为 0。
+    pub(crate) completed_at: u64,
+    /// 探测得到的文件总字节数，未知时为 None。
+    pub(crate) total_size: Option<u64>,
+    /// 已下载完成的字节数，每块数据成功写入目标文件后计入。
+    pub(crate) total_done: u64,
+    /// 探测到的 HTTP Range 支持情况。
+    pub(crate) supports_range: bool,
+    /// 最近一次错误的提示文字。
+    pub(crate) message: String,
+    /// 已采样到的最高下载速率，单位为字节每秒。
+    pub(crate) max_rate: f64,
+    /// 删除任务时是否同时删除目标文件。
+    pub(crate) delete_files: bool,
+    /// 当前下载速率，单位为字节每秒，仅保存在内存中。
+    pub(crate) rate: f64,
+}
+
+impl Task {
+    /// 引擎返回尚未注册的任务。保存路径由管理器分配。
+    pub(crate) fn draft(params: &TaskParams, protocol: Protocol, id: String, name: String) -> Self {
+        let created_at = now();
+        Self {
+            task_id: id,
+            protocol,
+            magnet_url: params.magnet_url.clone(),
+            torrent_path: None,
+            resolved_torrent_path: None,
+            sandbox_save_path: String::new(),
+            wrapper_path: None,
+            files: Vec::new(),
+            extents: TaskExtents::default(),
+            download_rate_history: Vec::new(),
+            upload_rate_history: Vec::new(),
+            max_upload_rate: None,
+            client_id: params.app_id.clone(),
+            directory: PathBuf::new(),
+            name,
+            status: Status::Queued,
+            created_at,
+            modified_at: created_at,
+            completed_at: 0,
+            total_size: None,
+            total_done: 0,
+            supports_range: false,
+            message: String::new(),
+            max_rate: 0.0,
+            rate: -1.0,
+            delete_files: false,
+        }
+    }
+
+    /// 根据目录映射定位任务目录和归档种子。
+    pub(crate) fn resolve(&mut self, config: &Config) {
+        self.resolved_torrent_path = self
+            .torrent_path
+            .as_ref()
+            .and_then(|path| path.resolve(config));
+        self.directory = config
+            .resolve(&self.sandbox_save_path)
+            .and_then(|root| {
+                self.wrapper_path.as_ref().map_or_else(
+                    || Some(root.clone()),
+                    |subdir| valid_relative(subdir).then(|| root.join(subdir)),
+                )
+            })
+            .unwrap_or_default();
+    }
+
+    /// 从文件已下载区间构造引擎续传参数。
+    pub(crate) fn http_checkpoint(&self) -> Option<Checkpoint> {
+        let http_file = self.files.iter().find(|file| file.index == 0);
+        (|| {
+            if self.protocol != Protocol::Http {
+                return None;
+            }
+            let file = http_file?;
+            let path = self.file_path(file)?;
+            let segments = file.segments.as_ref()?;
+            let size = self.extents.http_content_length?;
+            let etag = self.extents.http_etag.clone()?;
+            let ranges: Vec<_> = segments
+                .iter()
+                .filter(|s| s.status == SegmentStatus::Downloaded)
+                .map(|s| s.start..s.end)
+                .collect();
+            (!ranges.is_empty()).then(|| Checkpoint {
+                path,
+                url: self.task_id.clone(),
+                size,
+                etag,
+                ranges,
+            })
+        })()
+    }
+
+    /// 将已同步的 HTTP 检查点转成完整的文件覆盖区间。
+    pub(crate) fn update_http_segments(&mut self, checkpoint: Option<&Checkpoint>) {
+        if self.protocol != Protocol::Http {
+            return;
+        }
+        let Some(file) = self.files.iter_mut().find(|file| file.index == 0) else {
+            return;
+        };
+        file.size = self.total_size;
+        if let Some(checkpoint) = checkpoint {
+            self.extents.http_etag = Some(checkpoint.etag.clone());
+            self.extents.http_content_length = Some(checkpoint.size);
+            file.segments = Some(cover(checkpoint.size, checkpoint.ranges.clone()));
+        } else {
+            self.extents.http_etag = None;
+            self.extents.http_content_length = None;
+            file.segments = if self.status == Status::Completed {
+                self.total_size
+                    .map(|size| cover(size, std::iter::once(0..size).collect()))
+            } else {
+                self.total_size.map(|size| cover(size, Vec::new()))
+            };
+        }
+    }
+
+    /// 汇总已持久化的文件覆盖区间。临时写入量不计入重启后的进度。
+    pub(crate) fn http_total_done(&self) -> u64 {
+        self.files
+            .iter()
+            .filter_map(|file| file.segments.as_ref())
+            .flatten()
+            .filter(|segment| segment.status == SegmentStatus::Downloaded)
+            .map(|segment| segment.end - segment.start)
+            .sum()
+    }
+
+    /// 按 0.1% 进度记录最近样本，完成时将每 20 槽聚合成 1 个归档点。
+    #[allow(dead_code)] // 调度线程接入后用于采样实时速率。
+    pub(crate) fn sample_history(&mut self, rate: f64) {
+        const REALTIME: usize = 1000;
+        const ARCHIVE: usize = 50;
+        let completed = self.status == Status::Completed;
+        let end = if completed {
+            REALTIME
+        } else {
+            let Some(size) = self.total_size.filter(|&size| size > 0) else {
+                return;
+            };
+            ((u128::from(self.total_done.min(size)) * REALTIME as u128) / u128::from(size)) as usize
+        };
+        if end == 0 || (completed && self.download_rate_history.is_empty()) {
+            return;
+        }
+        let history = &mut self.download_rate_history;
+        history.resize(REALTIME + ARCHIVE, -1.0);
+        let previous = history[..end].iter().rposition(|&sample| sample >= 0.0);
+        let first = previous.map_or(0, |index| (index + 1).min(end - 1));
+        if !completed || first < end - 1 || history[end - 1] < 0.0 {
+            history[first..end].fill(rate);
+        }
+        history[end..REALTIME].fill(-1.0);
+        if completed {
+            for index in 0..ARCHIVE {
+                let width = REALTIME / ARCHIVE;
+                let (sum, count) = history[index * width..(index + 1) * width]
+                    .iter()
+                    .filter(|&&sample| sample >= 0.0)
+                    .fold((0.0, 0), |(sum, count), sample| (sum + sample, count + 1));
+                history[REALTIME + index] = if count == 0 {
+                    -1.0
+                } else {
+                    sum / f64::from(count)
+                };
+            }
+        }
+    }
+
+    /// 根据任务目录和已登记的相对文件路径构造实际路径。
+    pub(crate) fn file_path(&self, file: &TaskFile) -> Option<PathBuf> {
+        (!self.directory.as_os_str().is_empty() && valid_relative(&file.relative_path))
+            .then(|| self.directory.join(&file.relative_path))
+    }
+
+    pub(super) fn file_snapshot(&self, file: &TaskFile) -> TaskFileFfi {
+        let mut result = file.snapshot(&self.task_id);
+        result.full_path = self.file_path(file);
+        if self.protocol == Protocol::Http && result.downloaded.is_none() {
+            result.downloaded = Some(self.total_done);
+        }
+        result
+    }
+
+    /// 生成独立于任务生命周期的快照。
+    pub(crate) fn snapshot(&self, deleted: bool, include_files: bool) -> TaskFfi {
+        let files = if include_files {
+            self.files
+                .iter()
+                .map(|file| self.file_snapshot(file))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        TaskFfi {
+            app_id: self.client_id.clone(),
+            task_id: self.task_id.clone(),
+            name: self.name.clone(),
+            save_path: self.directory.clone(),
+            magnet_url: self.magnet_url.clone(),
+            torrent_path: self.resolved_torrent_path.clone(),
+            protocol: self.protocol,
+            status: self.status.code(),
+            total_size: self.total_size,
+            downloaded: self.total_done,
+            download_rate: self.rate,
+            max_download_rate: self.max_rate,
+            max_upload_rate: self.max_upload_rate,
+            download_rate_history: self.download_rate_history.clone(),
+            upload_rate_history: self.upload_rate_history.clone(),
+            created_at: self.created_at,
+            modified_at: self.modified_at,
+            completed_at: self.completed_at,
+            is_directory: self.protocol == Protocol::Torrent && self.files.len() > 1,
+            deleted,
+            files,
+        }
+    }
+}

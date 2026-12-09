@@ -1,0 +1,13 @@
+{
+  "name": "download-native",
+  "builtin-baseline": "771b0a2e7c473c3a6bee56553be4d5bb32bb653c",
+  "dependencies": [
+    {
+      "name": "libtorrent",
+      "default-features": false,
+      "features": [
+        "deprfun"
+      ]
+    }
+  ]
+}

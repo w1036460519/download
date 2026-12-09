@@ -1,355 +1,344 @@
-//! 唯一的 C ABI 入口。返回字符串和异步进度字符串由调用方释放。
+//! C ABI 使用 UTF-8 JSON 字符串交换数据。
+
+mod audit;
+mod types;
 
 use std::{
-    ffi::{CStr, CString, c_char, c_void},
+    ffi::c_char,
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
-    ptr,
-    sync::Mutex,
+    sync::{Mutex, MutexGuard},
+    time::Instant,
 };
-
-use serde_json::{Value, json};
-use tokio::sync::oneshot;
 
 use crate::{
-    http::{CancellationToken, HttpEngine},
-    manager::{Action, Command, Reply, Service, input},
+    manager::{Config, TaskResult, input},
+    service::{Service, Wake},
+    task::TaskParams,
 };
-
-type Progress = extern "C" fn(*const c_char);
-type Log = extern "C" fn(i32, *const c_char, *const c_char, *const c_char, i32, i64);
+use types::Response;
 
 static SERVICE: Mutex<Option<Service>> = Mutex::new(None);
-static PROGRESS: Mutex<Option<Progress>> = Mutex::new(None);
-static LOG: Mutex<Option<Log>> = Mutex::new(None);
 
-fn send(action: Action, data: Value) -> Reply {
-    let sender = SERVICE
-        .lock()
-        .unwrap()
-        .as_ref()
-        .ok_or((1, "下载器未初始化".to_owned()))?
-        .sender
-        .clone();
-    command(&sender, action, data)
-}
-
-fn command(
-    sender: &tokio::sync::mpsc::UnboundedSender<Command>,
-    action: Action,
-    data: Value,
-) -> Reply {
-    let (reply, response) = oneshot::channel();
-    sender
-        .send(Command {
-            action,
-            data,
-            reply,
-        })
-        .map_err(|_| (1, "调度器已停止".to_owned()))?;
-    response
-        .blocking_recv()
-        .map_err(|_| (1, "调度器未返回结果".to_owned()))?
-}
-
-fn c_json(value: &Value) -> *mut c_char {
-    CString::new(value.to_string()).map_or(ptr::null_mut(), CString::into_raw)
-}
-
-fn result(call: impl FnOnce() -> Reply) -> *mut c_char {
-    let value = match catch_unwind(AssertUnwindSafe(call)) {
-        Ok(Ok(Value::Null)) => json!({"code": 0}),
-        Ok(Ok(data)) => json!({"code": 0, "data": data}),
-        Ok(Err((code, message))) => json!({"code": code, "message": message}),
-        Err(_) => json!({"code": 1, "message": "下载器内部异常"}),
-    };
-    c_json(&value)
-}
-
-unsafe fn text<'a>(value: *const c_char) -> Result<&'a str, (u8, String)> {
-    if value.is_null() {
-        return Err(input("参数为空"));
-    }
-    // 调用方提供有效的 NUL 结尾字符串，借用只在本次调用内有效。
-    unsafe { CStr::from_ptr(value) }
-        .to_str()
-        .map_err(|error| input(error.to_string()))
-}
-
-unsafe fn input_json(value: *const c_char) -> Reply {
-    serde_json::from_str(unsafe { text(value) }?).map_err(|error| input(error.to_string()))
-}
-
-pub(crate) fn publish(value: &Value) {
-    let callback = *PROGRESS.lock().unwrap();
-    if let Some(callback) = callback {
-        let message = c_json(value);
-        if !message.is_null() {
-            callback(message);
-        }
-    }
-}
-
-fn log_error(message: &str) {
-    let callback = *LOG.lock().unwrap();
-    if let Some(callback) = callback
-        && let Ok(message) = CString::new(message)
-    {
-        let timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as i64;
-        callback(
-            2,
-            message.as_ptr(),
-            c"".as_ptr(),
-            c"".as_ptr(),
-            0,
-            timestamp,
-        );
-    } else {
-        eprintln!("{message}");
-    }
-}
-
+/// 新接口有独立的版本探测，加载后先检查布局再调用同名方法。
 #[unsafe(no_mangle)]
-pub extern "C" fn create() -> *mut c_char {
-    result(|| Ok(Value::Null))
+pub extern "C" fn download_abi_version() -> u32 {
+    4
+}
+
+fn run(
+    operation: &str,
+    audit_success: bool,
+    call: impl FnOnce(&mut audit::Context) -> TaskResult<Response>,
+) -> *mut c_char {
+    let started = Instant::now();
+    let mut context = audit::Context::default();
+    let result = catch_unwind(AssertUnwindSafe(|| call(&mut context)))
+        .unwrap_or_else(|_| Err((1, "下载器内部异常".into())));
+    if audit_success || result.is_err() {
+        audit::record(operation, started, &context, &result);
+    }
+    types::result(result)
+}
+
+fn service() -> TaskResult<MutexGuard<'static, Option<Service>>> {
+    let guard = SERVICE
+        .lock()
+        .map_err(|_| (1, "下载服务锁异常".to_owned()))?;
+    if guard.is_none() {
+        return Err((1, "下载器未初始化".into()));
+    }
+    Ok(guard)
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn init(config: *const c_char) -> *mut c_char {
-    result(|| {
-        let config = unsafe { input_json(config) }?;
-        let mut service = SERVICE.lock().unwrap();
-        if service.is_none() {
-            *service = Some(Service::start(config)?);
+    run("init", true, |context| {
+        let config: Config = unsafe { types::request(config)? };
+        context.app_id = Some(config.client_id.clone());
+        let mut guard = SERVICE
+            .lock()
+            .map_err(|_| (1, "下载服务锁异常".to_owned()))?;
+        if guard.is_some() {
+            return Err(input("下载器已初始化"));
         }
-        Ok(json!({"absolute_paths": true}))
+        if let Some(directory) = config.documents_dir() {
+            audit::open(directory);
+        }
+        *guard = Some(Service::start(config)?);
+        Ok(Response::default())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn set_config(config: *const c_char) -> *mut c_char {
+    run("set_config", true, |context| {
+        let config: Config = unsafe { types::request(config)? };
+        context.app_id = Some(config.client_id.clone());
+        service()?
+            .as_mut()
+            .expect("服务已初始化")
+            .configure(config)?;
+        Ok(Response::default())
     })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn destroy() {
     let _ = catch_unwind(|| {
-        let mut global = SERVICE.lock().unwrap();
-        if let Some(service) = global.take() {
-            let _ = command(&service.sender, Action::Shutdown, Value::Null);
-            let _ = service.worker.join();
+        let mut guard = SERVICE.lock().unwrap_or_else(|error| error.into_inner());
+        let started = Instant::now();
+        if let Some(service) = guard.take() {
+            drop(service);
+            audit::record("destroy", started, &audit::Context::default(), &Ok(()));
         }
-        *PROGRESS.lock().unwrap() = None;
-        *LOG.lock().unwrap() = None;
+        audit::close();
     });
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn release_memory(pointer: *mut c_void) {
-    if !pointer.is_null() {
-        // 只接受本库转移给调用方的、尚未释放的字符串。
-        drop(unsafe { CString::from_raw(pointer.cast()) });
+pub unsafe extern "C" fn release_task_result(result: *mut c_char) {
+    unsafe { types::free_result(result) };
+}
+
+unsafe fn call_task(
+    name: &str,
+    audit_success: bool,
+    params: *const c_char,
+    operation: impl FnOnce(&mut Service, TaskParams) -> TaskResult<Response>,
+) -> *mut c_char {
+    run(name, audit_success, |context| {
+        let params = unsafe { types::request(params)? };
+        context.task(&params);
+        let mut guard = service()?;
+        let service = guard.as_mut().expect("服务已初始化");
+        operation(service, params)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn add_task(params: *const c_char) -> *mut c_char {
+    unsafe {
+        call_task("add_task", true, params, |service, value| {
+            service.add_task(value)?;
+            Ok(Response::default())
+        })
     }
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn set_progress_callback(callback: Option<Progress>) -> *mut c_char {
-    result(|| {
-        *PROGRESS.lock().unwrap() = callback;
-        Ok(Value::Null)
+pub unsafe extern "C" fn pause_task(params: *const c_char) -> *mut c_char {
+    unsafe {
+        call_task("pause_task", true, params, |service, value| {
+            service.pause_task(value)?;
+            Ok(Response::default())
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn resume_task(params: *const c_char) -> *mut c_char {
+    unsafe {
+        call_task("resume_task", true, params, |service, value| {
+            service.resume_task(value)?;
+            Ok(Response::default())
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn delete_task(params: *const c_char) -> *mut c_char {
+    unsafe {
+        call_task("delete_task", true, params, |service, value| {
+            service.delete_task(value)?;
+            Ok(Response::default())
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn get_task(params: *const c_char) -> *mut c_char {
+    unsafe {
+        call_task("get_task", false, params, |service, value| {
+            service.get_task(value).map(Response::task)
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn list_tasks(_request: *const c_char) -> *mut c_char {
+    run("list_tasks", false, |_| {
+        let tasks = service()?.as_ref().expect("服务已初始化").list_tasks()?;
+        Ok(Response {
+            tasks,
+            ..Response::default()
+        })
     })
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn set_log_callback(callback: Option<Log>) -> *mut c_char {
-    result(|| {
-        *LOG.lock().unwrap() = callback;
-        Ok(Value::Null)
-    })
-}
-
-macro_rules! dispatch {
-    ($($name:ident: $action:ident),+ $(,)?) => {$(
-        #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn $name(params: *const c_char) -> *mut c_char {
-            result(|| send(Action::$action, unsafe { input_json(params) }?))
-        }
-    )+};
-}
-
-dispatch!(
-    set_config: Config, add_task: Add, pause_task: Pause, resume_task: Resume,
-    delete_task: Delete, list_tasks: List, get_task: Get,
-);
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn parse_http_url(url: *const c_char) -> *mut c_char {
-    result(|| {
-        let url =
-            reqwest::Url::parse(unsafe { text(url) }?).map_err(|error| input(error.to_string()))?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|error| (1, error.to_string()))?;
-        let metadata = runtime
-            .block_on(async {
-                HttpEngine::new(1, 1)?
-                    .probe(url.clone(), &CancellationToken::new())
-                    .await
-            })
-            .map_err(|error| {
-                log_error(&format!("HTTP 探测失败: {error}"));
-                (5, error.to_string())
-            })?;
-        Ok(json!({
-            "url": url.as_str(), "support_range": metadata.supports_range,
-            "files": [{"file_index": 0, "name": metadata.file_name, "path": metadata.file_name, "total_size": metadata.size}]
-        }))
+pub unsafe extern "C" fn parse_task(params: *const c_char) -> *mut c_char {
+    run("parse_task", true, |context| {
+        let params = unsafe { types::request(params)? };
+        context.task(&params);
+        let task = service()?
+            .as_ref()
+            .expect("服务已初始化")
+            .parse_task(&params)?;
+        context.set_task_id(Some(&task.task_id));
+        Ok(Response {
+            parsed: Some(task),
+            ..Response::default()
+        })
     })
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn get_files(params: *const c_char) -> *mut c_char {
-    result(|| {
-        let data = unsafe { input_json(params) }?;
-        let dir = data
-            .get("dir_path")
-            .and_then(Value::as_str)
-            .filter(|p| !p.is_empty())
-            .ok_or_else(|| input("目录不能为空"))?;
-        let directory =
-            std::fs::read_dir(Path::new(dir)).map_err(|error| (5, error.to_string()))?;
-        let mut files = Vec::new();
-        for entry in directory {
-            let entry = entry.map_err(|error| (5, error.to_string()))?;
-            let kind = entry.file_type().map_err(|error| (5, error.to_string()))?;
-            if !(kind.is_dir() || kind.is_file()) {
-                continue;
-            }
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let size = entry.metadata().map_or(0, |metadata| metadata.len());
-            files.push(json!({
-                "name": name, "path": name, "full_path": path, "is_dir": kind.is_dir(),
-                "extension": path.extension().and_then(|v| v.to_str()).unwrap_or(""),
-                "total_size": if kind.is_dir() { 0 } else { size }, "file_index": -1
-            }));
+pub unsafe extern "C" fn get_files(directory: *const c_char) -> *mut c_char {
+    run("get_files", false, |_| {
+        #[derive(serde::Deserialize)]
+        struct Request {
+            directory: String,
         }
-        Ok(Value::Array(files))
+        let request: Request = unsafe { types::request(directory)? };
+        let files = service()?
+            .as_ref()
+            .expect("服务已初始化")
+            .get_files(Path::new(&request.directory))?;
+        Ok(Response {
+            files,
+            ..Response::default()
+        })
     })
 }
 
-macro_rules! unavailable {
-    ($($name:ident),+ $(,)?) => {$(
-        #[unsafe(no_mangle)]
-        pub extern "C" fn $name(_: *const c_char) -> *mut c_char {
-            result(|| Err((5, "当前 Rust 试用版暂不支持此功能".to_owned())))
-        }
-    )+};
+/// 回调仅唤醒 Dart。它必须异步派发，不能在回调栈内重入 ABI。
+/// 取消订阅时同时清空队列，避免关闭监听器后遗留外部指针。
+#[unsafe(no_mangle)]
+pub extern "C" fn set_progress_callback(callback: Option<Wake>) {
+    let guard = SERVICE.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(service) = guard.as_ref() {
+        service.set_progress_callback(callback);
+    }
 }
 
-unavailable!(
-    parse_magnet,
-    parse_torrent_file,
-    set_file_priority,
-    scan_local_file,
-    save_playback_progress
-);
+#[unsafe(no_mangle)]
+pub extern "C" fn take_task_events() -> *mut c_char {
+    run("take_task_events", false, |_| {
+        let guard = service()?;
+        Ok(Response {
+            tasks: guard.as_ref().expect("服务已初始化").take_task_events(),
+            ..Response::default()
+        })
+    })
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{
-        io::{Read, Write},
-        net::TcpListener,
-        sync::atomic::{AtomicBool, Ordering},
-        thread,
-        time::{Duration, Instant},
+        ffi::{CStr, CString},
+        ptr,
+        sync::mpsc::{self, Sender},
+        time::Duration,
     };
 
-    static COMPLETED: AtomicBool = AtomicBool::new(false);
-
-    extern "C" fn on_progress(message: *const c_char) {
-        if let Ok(value) = unsafe { input_json(message) } {
-            if value["status"] == 2 {
-                COMPLETED.store(true, Ordering::Relaxed);
-            }
+    static WAKES: Mutex<Option<Sender<Option<String>>>> = Mutex::new(None);
+    extern "C" fn on_wake() {
+        if let Some(sender) = WAKES.lock().unwrap().as_ref() {
+            let _ = sender.send(std::thread::current().name().map(str::to_owned));
         }
-        unsafe {
-            release_memory(message.cast_mut().cast());
-        }
-    }
-
-    fn take(pointer: *mut c_char) -> Value {
-        let value = unsafe { input_json(pointer) }.expect("ABI 返回 JSON");
-        unsafe {
-            release_memory(pointer.cast());
-        }
-        assert_eq!(value["code"], 0, "{value}");
-        value["data"].clone()
-    }
-
-    fn call(function: unsafe extern "C" fn(*const c_char) -> *mut c_char, value: Value) -> Value {
-        let value = CString::new(value.to_string()).unwrap();
-        take(unsafe { function(value.as_ptr()) })
     }
 
     #[test]
-    fn abi_queue_download_restart_and_delete() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/payload", listener.local_addr().unwrap());
-        let server = thread::spawn(move || {
-            for _ in 0..2 {
-                let (mut socket, _) = listener.accept().unwrap();
-                let mut request = Vec::new();
-                while !request.ends_with(b"\r\n\r\n") {
-                    let mut byte = [0];
-                    socket.read_exact(&mut byte).unwrap();
-                    request.push(byte[0]);
-                }
-                socket.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 5\r\nContent-Disposition: attachment; filename=fixture.txt\r\n\r\nhello").unwrap();
-            }
-        });
-        let directory =
-            std::env::temp_dir().join(format!("rust-wrapper-abi-{}", std::process::id()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let config = json!({"client_id":"test","work_dir":directory,"save_path":directory,
-                            "max_concurrent_downloads":0});
-        let id = json!({"task_id":url});
-        take(create());
-        take(set_progress_callback(Some(on_progress)));
-        assert_eq!(call(init, config.clone())["absolute_paths"], true);
-        call(add_task, json!({"protocol":0,"client_id":"test","url":url}));
-        assert_eq!(call(get_task, id.clone())["status"], 4);
-        call(pause_task, id.clone());
-        assert_eq!(call(get_task, id.clone())["status"], 1);
-        call(set_config, json!({"max_concurrent_downloads":1}));
-        call(resume_task, id.clone());
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !COMPLETED.load(Ordering::Relaxed) {
-            assert!(
-                Instant::now() < deadline,
-                "未收到完成回调: {}",
-                call(get_task, id.clone())
+    fn task_operations_return_status_and_publish_changes() {
+        let (sender, wakes) = mpsc::channel();
+        *WAKES.lock().unwrap() = Some(sender);
+        let temp = tempfile::tempdir().unwrap();
+        let config = CString::new(
+            serde_json::json!({
+                "client_id": "test", "default_save_key": "document",
+                "save_path_map": { "document": temp.path() }, "dl_rate_limit": 0,
+                "max_concurrent_downloads": 5, "max_retries": 2, "network_type": 1,
+                "allow_mobile_data": false
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let params = c"{\"app_id\":\"test\",\"task_id\":\"https://example.invalid/file\",\"protocol\":\"http\"}";
+        let read = |result: *mut c_char| {
+            let parsed = serde_json::from_slice::<serde_json::Value>(
+                unsafe { CStr::from_ptr(result) }.to_bytes(),
             );
-            thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(
-            std::fs::read(directory.join("fixture.txt")).unwrap(),
-            b"hello"
-        );
-        destroy();
-        call(init, config);
-        assert_eq!(call(get_task, id.clone())["status"], 2);
-        call(delete_task, json!({"task_id":url,"delete_files":true}));
-        loop {
-            if call(list_tasks, json!({"client_id":"test"})) == json!([]) {
-                break;
+            unsafe { release_task_result(result) };
+            parsed.unwrap()
+        };
+        unsafe {
+            assert_eq!(read(init(config.as_ptr()))["code"], 0);
+            set_progress_callback(Some(on_wake));
+            for call in [
+                add_task as unsafe extern "C" fn(_) -> _,
+                pause_task,
+                resume_task,
+            ] {
+                let result = read(call(params.as_ptr()));
+                assert_eq!(result, serde_json::json!({"code": 0}));
             }
-            assert!(Instant::now() < deadline);
-            thread::sleep(Duration::from_millis(10));
+            let wake = wakes.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(wake.as_deref(), Some("download-scheduler"));
+            let events = read(take_task_events());
+            let changes = events["tasks"].as_array().unwrap();
+            assert_eq!(
+                changes
+                    .iter()
+                    .map(|task| task["status"].as_u64().unwrap())
+                    .collect::<Vec<_>>(),
+                [4, 1, 4]
+            );
+            assert!(
+                changes
+                    .iter()
+                    .all(|task| task["task_id"] == "https://example.invalid/file")
+            );
+            assert_eq!(read(add_task(params.as_ptr()))["code"], 0);
+            assert_eq!(read(resume_task(params.as_ptr()))["code"], 0);
+            assert_eq!(
+                read(get_task(params.as_ptr()))["tasks"][0]["protocol"],
+                "http"
+            );
+            assert!(wakes.try_recv().is_err());
+            assert_eq!(read(take_task_events()), serde_json::json!({"code":0}));
+            assert_eq!(
+                read(delete_task(params.as_ptr())),
+                serde_json::json!({"code":0})
+            );
+            assert!(wakes.recv_timeout(Duration::from_secs(2)).is_ok());
+            assert_eq!(read(take_task_events())["tasks"][0]["deleted"], true);
+            assert_ne!(read(get_task(params.as_ptr()))["code"], 0);
+            assert_eq!(read(list_tasks(ptr::null()))["code"], 0);
+            assert_eq!(read(add_task(ptr::null()))["code"], 3);
+            assert_eq!(read(add_task(c"{".as_ptr()))["code"], 3);
         }
-        assert!(!directory.join("fixture.txt").exists());
         destroy();
-        server.join().unwrap();
-        std::fs::remove_dir_all(directory).unwrap();
+        let log = std::fs::read_to_string(temp.path().join("application/logs/wrapper-audit.jsonl"))
+            .unwrap();
+        let entries: Vec<serde_json::Value> = log
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry["operation"] == "pause_task"
+                    && entry["remote_host"] == "example.invalid"
+                    && entry["code"] == 0)
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry["operation"] == "add_task" && entry["code"] == 3)
+        );
+        assert!(!log.contains("https://example.invalid/file"));
+        *WAKES.lock().unwrap() = None;
     }
 }

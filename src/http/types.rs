@@ -16,6 +16,7 @@ pub enum DownloadError {
 }
 
 impl std::fmt::Display for DownloadError {
+    /// 生成供日志或调用方展示的错误描述。
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Network(e) => write!(f, "HTTP 请求失败: {e}"),
@@ -29,16 +30,19 @@ impl std::fmt::Display for DownloadError {
 }
 impl std::error::Error for DownloadError {}
 impl From<reqwest::Error> for DownloadError {
+    /// 把请求或读取响应时的错误转换为下载网络错误。
     fn from(e: reqwest::Error) -> Self {
         Self::Network(e)
     }
 }
 impl From<io::Error> for DownloadError {
+    /// 把本地文件 I/O 错误转换为下载错误。
     fn from(e: io::Error) -> Self {
         Self::Disk(e)
     }
 }
 impl From<tokio::task::JoinError> for DownloadError {
+    /// 把 Tokio 工作任务的执行失败转换为下载错误。
     fn from(e: tokio::task::JoinError) -> Self {
         Self::Worker(e)
     }
@@ -59,11 +63,11 @@ pub struct Metadata {
 /// 仅记录已同步的字节。续传时必须传回给原目标文件。
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Checkpoint {
-    pub(super) path: PathBuf,
-    pub(super) url: String,
-    pub(super) etag: Vec<u8>,
-    pub(super) size: u64,
-    pub(super) ranges: Vec<Range<u64>>, // 半开区间，末尾偏移不包含在内。
+    pub(crate) path: PathBuf,
+    pub(crate) url: String,
+    pub(crate) etag: Vec<u8>,
+    pub(crate) size: u64,
+    pub(crate) ranges: Vec<Range<u64>>, // 半开区间，末尾偏移不包含在内。
 }
 
 /// 一次下载运行的正常退出结果。

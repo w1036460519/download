@@ -4,3 +4,6 @@ pub mod http;
 
 mod ffi;
 mod manager;
+mod service;
+mod task;
+mod torrent;

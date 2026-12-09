@@ -14,5 +14,10 @@ tokio-util = "0.7"
 percent-encoding = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
 webpki-roots = "1"
+rusqlite = { version = "0.43", features = ["bundled"] }
+tempfile = "3"
+
+[build-dependencies]
+cc = "1"

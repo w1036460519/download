@@ -10,6 +10,7 @@ use reqwest::{
 use super::{CancellationToken, DownloadError, HttpEngine, Metadata, permit};
 
 impl HttpEngine {
+    /// 发送可取消的 GET 请求，按需携带 Range 和 If-Range 请求头。
     pub(super) async fn send(
         &self,
         url: Url,
@@ -40,6 +41,57 @@ impl HttpEngine {
         }
     }
 
+    /// 创建可入队的 HTTP 任务。添加时即使离线也可成功。
+    pub(crate) fn draft_task(
+        params: &crate::task::TaskParams,
+    ) -> Result<crate::manager::task::Task, DownloadError> {
+        let id = params
+            .task_id
+            .as_ref()
+            .ok_or(DownloadError::InvalidResponse("缺少任务地址"))?;
+        let url =
+            Url::parse(id).map_err(|_| DownloadError::InvalidResponse("无效 HTTP 下载地址"))?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(DownloadError::InvalidResponse("仅支持 HTTP 和 HTTPS"));
+        }
+        let name = url
+            .path_segments()
+            .and_then(|mut path| path.next_back())
+            .filter(|value| !value.is_empty())
+            .unwrap_or("download")
+            .to_owned();
+        Ok(crate::manager::task::Task::draft(
+            params,
+            crate::task::Protocol::Http,
+            id.clone(),
+            name,
+        ))
+    }
+
+    /// 探测 HTTP 元数据并创建唯一的任务文件。已知长度时初始化待下载区间。
+    pub(crate) async fn parse_task(
+        &self,
+        params: &crate::task::TaskParams,
+    ) -> Result<crate::manager::task::Task, DownloadError> {
+        let mut task = Self::draft_task(params)?;
+        let url = Url::parse(&task.task_id)
+            .map_err(|_| DownloadError::InvalidResponse("无效 HTTP 下载地址"))?;
+        let metadata = self.probe(url, &CancellationToken::new()).await?;
+        task.name = metadata.file_name;
+        task.total_size = metadata.size;
+        task.supports_range = metadata.supports_range;
+        task.files.push(crate::task::TaskFile {
+            index: 0,
+            relative_path: task.name.clone().into(),
+            size: metadata.size,
+            selected: true,
+            segments: metadata
+                .size
+                .map(|size| crate::task::cover(size, Vec::new())),
+        });
+        Ok(task)
+    }
+
     /// 获取元数据。探测返回后不保留正文流。
     pub async fn probe(
         &self,
@@ -50,7 +102,7 @@ impl HttpEngine {
         Ok(self.inspect(url, cancel).await?.0)
     }
 
-    // 如果探测得到 200，把正文交给顺序下载，省去第二次 GET。
+    /// 如果探测得到 200，把正文交给顺序下载，省去第二次 GET。
     pub(super) async fn inspect(
         &self,
         url: Url,
@@ -88,6 +140,7 @@ impl HttpEngine {
     }
 }
 
+/// 从响应提取文件元数据，只保留可用于续传校验的强 ETag。
 fn metadata(response: &Response, size: Option<u64>, supports_range: bool) -> Metadata {
     let etag = response
         .headers()
@@ -111,6 +164,7 @@ fn metadata(response: &Response, size: Option<u64>, supports_range: bool) -> Met
     }
 }
 
+/// 判断响应正文是否未经过内容编码，以便按字节偏移写入。
 pub(super) fn identity(response: &Response) -> bool {
     response
         .headers()
@@ -145,6 +199,7 @@ pub(super) fn content_range(response: &Response) -> Option<(Range<u64>, u64)> {
 }
 
 // 文件名只能作为目标目录下的单个文件名使用。
+/// 清理候选文件名，使其可以作为本地目标文件名。
 fn safe_file_name(value: &str) -> Option<String> {
     let name = value.rsplit(['/', '\\']).next()?.trim();
     let name = name.replace(
@@ -174,6 +229,7 @@ fn safe_file_name(value: &str) -> Option<String> {
     })
 }
 
+/// 依次尝试 filename*、filename 和重定向后的 URL，最后使用 download。
 fn file_name(disposition: Option<&HeaderValue>, url: &Url) -> String {
     use percent_encoding::percent_decode_str;
 
@@ -232,7 +288,71 @@ fn file_name(disposition: Option<&HeaderValue>, url: &Url) -> String {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn parses_task_with_pending_file_segments() {
+        use crate::task::{Segment, SegmentStatus, TaskParams};
+        use std::{
+            io::{BufRead, BufReader, Write},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/ignored", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = BufReader::new(&socket);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if request.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            socket
+                .write_all(
+                    concat!(
+                        "HTTP/1.1 206 Partial Content\r\n",
+                        "Content-Range: bytes 0-0/100\r\n",
+                        "Content-Length: 1\r\n",
+                        "Content-Disposition: attachment; filename=chosen.bin\r\n",
+                        "Connection: close\r\n\r\na",
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+        });
+        let engine = HttpEngine::new(1, 1).unwrap();
+        let task = engine
+            .parse_task(&TaskParams {
+                task_id: Some(url),
+                ..TaskParams::default()
+            })
+            .await
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(task.total_size, Some(100));
+        assert_eq!(task.total_done, 0);
+        assert!(task.supports_range);
+        assert_eq!(task.files.len(), 1);
+        assert_eq!(
+            task.files[0].relative_path,
+            std::path::Path::new("chosen.bin")
+        );
+        assert_eq!(
+            task.files[0].segments.as_deref(),
+            Some(
+                [Segment {
+                    start: 0,
+                    end: 100,
+                    status: SegmentStatus::Pending,
+                }]
+                .as_slice()
+            )
+        );
+    }
+
     #[test]
+    /// 验证下载文件名的解析和回退规则。
     fn resolves_download_filename() {
         let url = Url::parse("https://example.com/files/my%20archive.zip?token=abc").unwrap();
         let disposition = HeaderValue::from_static(
