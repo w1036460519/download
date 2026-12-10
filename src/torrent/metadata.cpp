@@ -202,7 +202,14 @@ void* dw_bt_add(void* session, const char* source, bool magnet, const char* dire
                 char* error, std::size_t capacity) noexcept {
     try {
         auto& engine = static_cast<DownloadSession*>(session)->session;
-        auto params = magnet ? lt::parse_magnet_uri(source) : lt::load_torrent_file(source);
+        lt::error_code ec;
+        auto params = magnet
+            ? lt::parse_magnet_uri(source, ec)
+            : lt::load_torrent_file(source, ec, lt::load_torrent_limits{});
+        if (ec) {
+            copy_error(error, capacity, ec.message().c_str());
+            return nullptr;
+        }
         params.save_path = directory;
         params.flags &= ~(lt::torrent_flags::auto_managed | lt::torrent_flags::paused);
         params.flags |= lt::torrent_flags::duplicate_is_error;
@@ -219,7 +226,12 @@ void* dw_bt_add(void* session, const char* source, bool magnet, const char* dire
             }
         }
         auto handle = std::make_unique<lt::torrent_handle>();
-        *handle = engine.add_torrent(std::move(params));
+        // 显式接收错误码，兼容未启用异常重载的 libtorrent 构建。
+        *handle = engine.add_torrent(std::move(params), ec);
+        if (ec) {
+            copy_error(error, capacity, ec.message().c_str());
+            return nullptr;
+        }
         return handle.release();
     } catch (const std::exception& exception) {
         copy_error(error, capacity, exception.what());

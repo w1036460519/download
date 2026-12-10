@@ -81,6 +81,9 @@ fn main() {
             .define("WIN32_LEAN_AND_MEAN", None)
             .define("_WIN32_WINNT", "0x0601");
     }
+    if target.ends_with("-msvc") {
+        build.flag("/EHsc");
+    }
     build.compile("dw_torrent_metadata");
 
     for dir in [&torrent, &deps] {
