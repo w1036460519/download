@@ -165,8 +165,7 @@ impl HttpEngine {
         }
     }
 
-    /// 为单个任务绑定进度计数、分片数和重试次数，共用原引擎的请求额度和限速。
-    #[allow(dead_code)] // 接入任务调度后用于跟踪写盘进度。
+    /// 为单个任务绑定进度计数和重试次数，共用原引擎的请求额度和限速。
     pub(crate) fn tracking(&self, written: Arc<AtomicU64>, retries: u32) -> Self {
         let mut engine = self.clone();
         engine.written = Some(written);
@@ -182,7 +181,6 @@ impl HttpEngine {
     }
 
     /// 使用已保留的目标路径执行任务，将落盘结果写回任务文件的分片。
-    #[allow(dead_code)] // 调度接入后调用。
     pub(crate) async fn download_task(
         &self,
         task: &mut crate::manager::task::Task,
@@ -248,6 +246,7 @@ impl HttpEngine {
             if let Some(outcome) = result {
                 return Ok(outcome);
             }
+            tracing::warn!("服务端分片响应不符合预期，切换到顺序下载，任务 {}", job.url);
             let _permit = permit(&self.requests, cancel).await?;
             let response = self.send(job.url.clone(), None, None, cancel).await;
             let response = match response {
@@ -257,6 +256,7 @@ impl HttpEngine {
             return self.sequential(&job.path, Some(response), cancel).await;
         }
 
+        tracing::info!(size = ?meta.size, supports_range = meta.supports_range, "开始顺序下载，任务 {}", job.url);
         if let Some(response) = response {
             return self.sequential(&job.path, Some(response), cancel).await;
         }
@@ -337,6 +337,13 @@ impl HttpEngine {
         let file = open_file(job.path.clone(), completed.is_empty()).await?;
         self.set_written(completed.iter().map(|range| range.end - range.start).sum());
         let missing = missing_ranges(size, &completed, DEFAULT_PARTS);
+        tracing::info!(
+            size,
+            pending_parts = missing.len(),
+            completed_ranges = completed.len(),
+            "开始分片下载，任务 {}",
+            job.url
+        );
         let workers_cancel = cancel.child_token();
         let mut workers = JoinSet::new();
         let part_slots = Arc::new(Semaphore::new(DEFAULT_PARTS));
@@ -349,17 +356,26 @@ impl HttpEngine {
                 workers_cancel.clone(),
             );
             let part_slots = part_slots.clone();
-            workers.spawn(async move {
-                let mut offset = range.start;
-                let _slot = match permit(&part_slots, &token).await {
-                    Ok(slot) => slot,
-                    Err(error) => return (range.start..offset, Err(error)),
-                };
-                let result = engine
-                    .fetch_range(url, range.end, size, etag, &file, &mut offset, &token)
-                    .await;
-                (range.start..offset, result)
-            });
+            workers.spawn(
+                tracing::instrument::WithSubscriber::with_current_subscriber(async move {
+                    let mut offset = range.start;
+                    let _slot = match permit(&part_slots, &token).await {
+                        Ok(slot) => slot,
+                        Err(error) => return (range.start..offset, Err(error)),
+                    };
+                    let result = engine
+                        .fetch_range(url, range.end, size, etag, &file, &mut offset, &token)
+                        .await;
+                    tracing::debug!(
+                        start = range.start,
+                        written_end = offset,
+                        end = range.end,
+                        ?result,
+                        "分片作业结束"
+                    );
+                    (range.start..offset, result)
+                }),
+            );
         }
         let mut failure = None;
         let mut fallback = false;
@@ -458,8 +474,11 @@ impl HttpEngine {
             };
             match result {
                 Err(
-                    DownloadError::Network(_) | DownloadError::InvalidResponse("下载正文提前结束"),
-                ) if attempt < self.retries => {}
+                    error @ (DownloadError::Network(_)
+                    | DownloadError::InvalidResponse("下载正文提前结束")),
+                ) if attempt < self.retries => {
+                    tracing::warn!(start = *offset, end, retry = attempt + 1, %error, "从已写入的位置重试分片，任务 {}", url);
+                }
                 result => return result.map(|()| true),
             }
         }

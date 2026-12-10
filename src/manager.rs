@@ -15,6 +15,7 @@ use crate::{
     torrent::TorrentEngine,
 };
 
+pub(crate) mod scheduler;
 mod store;
 pub(crate) mod task;
 use store::TaskStore;
@@ -36,11 +37,11 @@ pub(crate) struct Config {
     pub client_id: String,
     pub save_path_map: HashMap<String, PathBuf>,
     pub default_save_key: String,
+    /// 最大同时下载数
     pub max_concurrent_downloads: usize,
     pub dl_rate_limit: u64,
     pub max_retries: u32,
     pub network_type: u8,
-    #[allow(dead_code)] // 由后续的网络启停处理使用。
     pub allow_mobile_data: bool,
 }
 
@@ -83,15 +84,10 @@ impl Config {
         }
         Ok(())
     }
-
-    #[allow(dead_code)] // 调度线程接入后用于构造 HTTP 运行参数。
-    fn retry_limit(&self) -> u32 {
-        self.max_retries
-    }
 }
 
 /// 与数据库唯一键保持一致，重启加载多个 App 时同名任务可以共存。
-type TaskKey = (String, Protocol, String);
+pub(crate) type TaskKey = (String, Protocol, String);
 
 fn task_key(task: &Task) -> TaskKey {
     (task.client_id.clone(), task.protocol, task.task_id.clone())
@@ -105,6 +101,7 @@ pub(crate) struct Manager {
     torrent: TorrentEngine,
     store: TaskStore,
     task_events: Option<Box<dyn Fn(TaskFfi) + Send>>,
+    running: HashMap<TaskKey, scheduler::Run>,
 }
 
 impl Manager {
@@ -117,6 +114,7 @@ impl Manager {
         fs::create_dir_all(work_dir.join("logs")).map_err(failed)?;
         let mut store = TaskStore::open(&db_directory).map_err(failed)?;
         let mut tasks = HashMap::new();
+        let mut requeued = 0;
         for mut task in store.load(None, Some(false), None).map_err(failed)? {
             task.resolve(&config);
             if matches!(task.status, Status::Downloading | Status::Resolving) {
@@ -125,13 +123,21 @@ impl Manager {
                     task.total_done = task.http_total_done();
                 }
                 store.save(&task).map_err(failed)?;
+                requeued += 1;
             }
             tasks.insert(task_key(&task), task);
         }
         let engine = HttpEngine::new(config.max_concurrent_downloads, 32).map_err(failed)?;
         engine.set_rate(config.dl_rate_limit);
         let mut torrent = TorrentEngine::default();
-        torrent.set_limits(config.max_concurrent_downloads, config.dl_rate_limit);
+        torrent.set_rate(config.dl_rate_limit);
+        tracing::info!(
+            unfinished = tasks.len(),
+            requeued,
+            max_downloads = config.max_concurrent_downloads,
+            bytes_per_second = config.dl_rate_limit,
+            "任务管理器已加载未完成任务"
+        );
         Ok(Self {
             config,
             tasks,
@@ -139,6 +145,7 @@ impl Manager {
             torrent,
             store,
             task_events: None,
+            running: HashMap::new(),
         })
     }
 
@@ -163,8 +170,12 @@ impl Manager {
         self.engine
             .set_max_downloads(config.max_concurrent_downloads);
         self.engine.set_rate(config.dl_rate_limit);
-        self.torrent
-            .set_limits(config.max_concurrent_downloads, config.dl_rate_limit);
+        self.torrent.set_rate(config.dl_rate_limit);
+        tracing::info!(
+            max_downloads = config.max_concurrent_downloads,
+            bytes_per_second = config.dl_rate_limit,
+            "下载限制已应用"
+        );
         self.config = config;
         Ok(())
     }
@@ -256,20 +267,23 @@ impl Manager {
         Ok(files)
     }
 
-    /// 同步解析任务，HTTP 探测使用当前调用内的临时运行时。
-    pub fn parse_task(&self, params: &TaskParams) -> TaskResult<Task> {
-        match self.protocol(params)? {
-            Protocol::Torrent => TorrentEngine::parse_task(params),
-            Protocol::Http => {
+    /// 校验请求并复制 HTTP 引擎引用，实际解析由调用者在锁外执行。
+    pub fn prepare_parse(
+        &self,
+        params: TaskParams,
+    ) -> TaskResult<impl FnOnce() -> TaskResult<Task> + use<>> {
+        let protocol = self.protocol(&params)?;
+        let http = (protocol == Protocol::Http).then(|| self.engine.clone());
+        Ok(move || match http {
+            None => TorrentEngine::parse_task(&params),
+            Some(engine) => {
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                     .map_err(failed)?;
-                runtime
-                    .block_on(self.engine.parse_task(params))
-                    .map_err(failed)
+                runtime.block_on(engine.parse_task(&params)).map_err(failed)
             }
-        }
+        })
     }
 
     /// 返回任务详情，包含任务文件。
@@ -297,6 +311,11 @@ impl Manager {
         }
     }
 
+    /// 操作锁使用任务的主标识，磁力链接的别名也会落到同一把锁。
+    pub(crate) fn operation_key(&self, params: &TaskParams) -> TaskResult<TaskKey> {
+        self.require_task(params).map(|task| task_key(&task))
+    }
+
     fn require_task(&self, params: &TaskParams) -> TaskResult<Task> {
         let protocol = self.protocol(params)?;
         let id = params
@@ -314,11 +333,13 @@ impl Manager {
         action: EngineControl,
         status: Status,
     ) -> TaskResult<()> {
+        let previous = task.status;
         self.control_engine(&task, action)?;
         task.status = status;
         task.message.clear();
         task.modified_at = now().max(task.modified_at.saturating_add(1));
         self.store.save(&task).map_err(failed)?;
+        tracing::info!(?previous, ?status, "任务状态已保存，任务 {}", task.task_id);
         let id = task_key(&task);
         self.tasks.insert(id.clone(), task);
         self.emit_task_change(&self.tasks[&id], false);
@@ -336,21 +357,30 @@ impl Manager {
         task.modified_at = now().max(task.modified_at.saturating_add(1));
         self.store.save(&task).map_err(failed)?;
         self.tasks.insert(id.clone(), task.clone());
+        tracing::info!(delete_files, "开始清理任务，任务 {}", task.task_id);
         if let Err(error) = self.control_engine(&task, EngineControl::Delete { delete_files }) {
             task.status = Status::Error;
             task.message = error.1.clone();
-            if self.store.save(&task).is_ok() {
-                self.tasks.insert(id.clone(), task);
+            match self.store.save(&task) {
+                Ok(()) => {
+                    self.tasks.insert(id.clone(), task);
+                }
+                Err(save_error) => {
+                    tracing::error!(error = %save_error, "保存删除失败状态时出错")
+                }
             }
+            tracing::warn!(error = %error.1, "引擎清理任务失败，任务 {}", id.2);
             self.emit_task_change(&self.tasks[&id], false);
             return Err(error);
         }
         if let Err(error) = self.store.delete(&task) {
+            tracing::error!(%error, "删除任务记录失败，任务 {}", task.task_id);
             self.emit_task_change(&task, false);
             return Err(failed(error));
         }
         self.tasks.remove(&id);
         self.emit_task_change(&task, true);
+        tracing::info!(delete_files, "任务删除完成，任务 {}", task.task_id);
         Ok(())
     }
 
@@ -369,7 +399,7 @@ impl Manager {
                     .control_task(action, path.as_deref())
                     .map_err(failed)
             }
-            Protocol::Torrent => TorrentEngine::control(&task.task_id, action),
+            Protocol::Torrent => TorrentEngine::control(task, action),
         }
     }
 
@@ -480,6 +510,9 @@ impl Manager {
             }
             if changed {
                 self.emit_task_change(&current, false);
+                tracing::info!(?protocol, "已有任务已更新，任务 {}", current.task_id);
+            } else {
+                tracing::debug!(?protocol, "任务已经存在，任务 {}", current.task_id);
             }
             return Ok(());
         }
@@ -499,6 +532,7 @@ impl Manager {
             Self::select_files(&mut task, selection)?;
         }
         self.save_added_task(&mut task, seed.map(|bytes| (seed_hash, bytes)))?;
+        tracing::info!(?protocol, status = ?task.status, files = task.files.len(), "新任务已保存，任务 {}", task.task_id);
         self.tasks.insert(id.clone(), task);
         self.emit_task_change(&self.tasks[&id], false);
         Ok(())

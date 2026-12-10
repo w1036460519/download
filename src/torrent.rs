@@ -1,14 +1,23 @@
 //! 使用 libtorrent 解析种子和磁力链接，转换为 Rust 自有任务。
 use std::{
-    ffi::{CStr, c_char, c_void},
+    ffi::{CStr, CString, c_char, c_void},
     fs,
     path::PathBuf,
     ptr::NonNull,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use crate::{
-    manager::{TaskResult, input, task::Task},
-    task::{EngineControl, Protocol, TaskFile, TaskParams},
+    http::CancellationToken,
+    manager::{
+        TaskResult, failed, input,
+        task::{Status, Task},
+    },
+    task::{EngineControl, Protocol, TaskFile, TaskParams, cover},
 };
 
 #[repr(C)]
@@ -19,6 +28,34 @@ struct FileView {
 }
 
 unsafe extern "C" {
+    fn dw_bt_open(error: *mut c_char, capacity: usize) -> *mut c_void;
+    fn dw_bt_close(session: *mut c_void);
+    fn dw_bt_add(
+        session: *mut c_void,
+        source: *const c_char,
+        magnet: bool,
+        directory: *const c_char,
+        selected: *const u32,
+        count: usize,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> *mut c_void;
+    fn dw_bt_poll(
+        torrent: *mut c_void,
+        result: *mut NativeStatus,
+        metadata: *mut *mut c_void,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn dw_bt_file_progress(torrent: *mut c_void, bytes: *mut u64, count: usize) -> i32;
+    fn dw_bt_tracker_error(
+        session: *mut c_void,
+        torrent: *mut c_void,
+        code: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn dw_bt_remove(session: *mut c_void, torrent: *mut c_void) -> i32;
+    fn dw_bt_rate(session: *mut c_void, rate: i32);
     fn dw_torrent_parse(
         data: *const u8,
         size: usize,
@@ -44,21 +81,342 @@ impl Drop for Metadata {
 }
 
 #[derive(Default)]
+pub(crate) struct LiveTorrent {
+    pub(crate) metadata: Option<(String, Vec<TaskFile>)>,
+    pub(crate) file_progress: Option<Vec<u64>>,
+}
+
+#[derive(Default)]
+#[repr(C)]
+struct NativeStatus {
+    done: u64,
+    wanted: u64,
+    stage: i32,
+    peers: i32,
+    seeds: i32,
+    download_rate: i32,
+}
+
+impl NativeStatus {
+    fn stage_name(&self) -> &'static str {
+        match self.stage {
+            1 => "校验文件",
+            2 => "等待元数据",
+            3 => "下载",
+            4 => "完成",
+            _ => "等待",
+        }
+    }
+}
+
+struct Session(NonNull<c_void>);
+// libtorrent 的 session API 支持跨线程调用，Arc 确保会话晚于所有作业销毁。
+unsafe impl Send for Session {}
+unsafe impl Sync for Session {}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        unsafe { dw_bt_close(self.0.as_ptr()) };
+    }
+}
+
+struct ActiveTorrent {
+    session: Arc<Session>,
+    handle: Option<NonNull<c_void>>,
+}
+
+// 句柄只由一个下载作业持有，可在 Tokio 工作线程之间移动。
+unsafe impl Send for ActiveTorrent {}
+
+impl ActiveTorrent {
+    fn as_ptr(&self) -> *mut c_void {
+        self.handle.expect("运行中的 BT 作业持有句柄").as_ptr()
+    }
+
+    fn remove(&mut self) -> i32 {
+        self.handle.take().map_or(0, |handle| unsafe {
+            dw_bt_remove(self.session.0.as_ptr(), handle.as_ptr())
+        })
+    }
+}
+
+impl Drop for ActiveTorrent {
+    fn drop(&mut self) {
+        self.remove();
+    }
+}
+
+pub(crate) struct TorrentDownload {
+    session: Arc<Session>,
+}
+
+impl TorrentDownload {
+    pub(crate) async fn run(
+        self,
+        task: &mut Task,
+        cancel: CancellationToken,
+        written: Arc<AtomicU64>,
+        live: Arc<Mutex<LiveTorrent>>,
+    ) -> TaskResult<()> {
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
+        let magnet = task.resolved_torrent_path.is_none();
+        let source = if let Some(path) = &task.resolved_torrent_path {
+            path.to_str()
+        } else {
+            task.magnet_url.as_deref()
+        }
+        .ok_or_else(|| input("缺少可用的 BT 下载来源"))?;
+        let source = CString::new(source).map_err(failed)?;
+        let directory = CString::new(
+            task.directory
+                .to_str()
+                .ok_or_else(|| input("BT 下载目录无法转为 UTF-8"))?,
+        )
+        .map_err(failed)?;
+        let selected: Vec<_> = task
+            .files
+            .iter()
+            .filter(|file| file.selected)
+            .map(|file| file.index)
+            .collect();
+        tracing::info!(
+            source = if magnet { "magnet" } else { "torrent" },
+            selected_files = selected.len(),
+            "正在加入 libtorrent 会话，任务 {}",
+            task.task_id
+        );
+        let mut error = [0; 512];
+        // 添加种子和移除任务可能等待 native 会话，放到阻塞线程。
+        let mut active = tokio::task::spawn_blocking(move || {
+            let handle = unsafe {
+                dw_bt_add(
+                    self.session.0.as_ptr(),
+                    source.as_ptr(),
+                    magnet,
+                    directory.as_ptr(),
+                    selected.as_ptr(),
+                    selected.len(),
+                    error.as_mut_ptr(),
+                    error.len(),
+                )
+            };
+            let handle = NonNull::new(handle).ok_or_else(|| native_failure(&error))?;
+            Ok::<_, (u8, String)>(ActiveTorrent {
+                session: self.session,
+                handle: Some(handle),
+            })
+        })
+        .await
+        .map_err(failed)??;
+
+        tracing::info!("已加入 libtorrent 会话，任务 {}", task.task_id);
+        let result = Self::poll(task, &cancel, &written, &live, &mut active).await;
+        let cleanup = tokio::task::spawn_blocking(move || active.remove())
+            .await
+            .map_err(failed)?;
+        match cleanup {
+            0 => tracing::info!(
+                done = task.total_done,
+                "BT 作业已从会话移除，任务 {}",
+                task.task_id
+            ),
+            1 => tracing::warn!(
+                done = task.total_done,
+                "未收到 BT 暂停确认，已请求移除作业，任务 {}",
+                task.task_id
+            ),
+            _ => tracing::error!("BT 作业移除失败，任务 {}", task.task_id),
+        }
+        result
+    }
+
+    async fn poll(
+        task: &mut Task,
+        cancel: &CancellationToken,
+        written: &AtomicU64,
+        live: &Mutex<LiveTorrent>,
+        active: &mut ActiveTorrent,
+    ) -> TaskResult<()> {
+        let mut last_stage = None;
+        let mut last_tracker_error = None;
+        let mut last_report = Instant::now();
+        let mut last_sample = None;
+        loop {
+            let mut status = NativeStatus::default();
+            let state;
+            {
+                let mut files = std::ptr::null_mut();
+                let mut error = [0; 512];
+                state = unsafe {
+                    dw_bt_poll(
+                        active.as_ptr(),
+                        &mut status,
+                        if task.files.is_empty() {
+                            &mut files
+                        } else {
+                            std::ptr::null_mut()
+                        },
+                        error.as_mut_ptr(),
+                        error.len(),
+                    )
+                };
+                if state < 0 {
+                    return Err(native_failure(&error));
+                }
+                if let Some(files) = NonNull::new(files) {
+                    let files = Metadata(files);
+                    let name = read_string(unsafe { dw_torrent_name(files.0.as_ptr()) });
+                    task.name = name;
+                    task.files = read_files(&files);
+                    live.lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .metadata = Some((task.name.clone(), task.files.clone()));
+                    tracing::info!(
+                        files = task.files.len(),
+                        "已获取 BT 元数据，任务 {}",
+                        task.task_id
+                    );
+                }
+            }
+            if state > 0 {
+                task.status = Status::Downloading;
+                task.total_size = Some(
+                    task.files
+                        .iter()
+                        .filter(|file| file.selected)
+                        .filter_map(|file| file.size)
+                        .sum(),
+                );
+            }
+            let mut tracker_code = [0; 96];
+            let failures = unsafe {
+                dw_bt_tracker_error(
+                    active.session.0.as_ptr(),
+                    active.as_ptr(),
+                    tracker_code.as_mut_ptr(),
+                    tracker_code.len(),
+                )
+            };
+            if failures > 0 {
+                let code = read_string(tracker_code.as_ptr());
+                if last_tracker_error.as_ref() != Some(&code) || (failures as u32).is_power_of_two()
+                {
+                    tracing::warn!(%code, failures, "BT Tracker 请求失败，任务 {}", task.task_id);
+                }
+                last_tracker_error = Some(code);
+            }
+            task.total_done = status.done;
+            written.store(status.done, Ordering::Relaxed);
+            if last_stage != Some(status.stage) || last_report.elapsed() >= Duration::from_secs(60)
+            {
+                tracing::info!(
+                    stage = status.stage_name(),
+                    peers = status.peers,
+                    seeds = status.seeds,
+                    downloaded = status.done,
+                    total = status.wanted,
+                    bytes_per_second = status.download_rate,
+                    "BT 状态，任务 {}",
+                    task.task_id
+                );
+                last_stage = Some(status.stage);
+                last_report = Instant::now();
+            }
+            if state == 1
+                && last_sample
+                    .is_none_or(|sample: Instant| sample.elapsed() >= Duration::from_secs(1))
+            {
+                last_sample = Some(Instant::now());
+                if let Some(last) = task.files.iter().map(|file| file.index).max() {
+                    let mut bytes = vec![0; last as usize + 1];
+                    let sampled = unsafe {
+                        dw_bt_file_progress(active.as_ptr(), bytes.as_mut_ptr(), bytes.len())
+                    };
+                    if sampled == 0 && bytes != task.bt_file_progress {
+                        task.bt_file_progress = bytes.clone();
+                        live.lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .file_progress = Some(bytes);
+                    }
+                }
+            }
+            if state == 2 {
+                for file in task.files.iter_mut().filter(|file| file.selected) {
+                    file.segments = file.size.map(|size| cover(size, vec![0..size]));
+                }
+                task.bt_file_progress.clear();
+                task.status = Status::Completed;
+                return Ok(());
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    tracing::info!("收到 BT 停止信号，任务 {}", task.task_id);
+                    return Ok(());
+                },
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+            }
+        }
+    }
+}
+
+fn native_failure(error: &[c_char]) -> (u8, String) {
+    failed(read_string(error.as_ptr()))
+}
+
+fn read_string(value: *const c_char) -> String {
+    unsafe { CStr::from_ptr(value) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn read_files(metadata: &Metadata) -> Vec<TaskFile> {
+    let ptr = metadata.0.as_ptr();
+    (0..unsafe { dw_torrent_file_count(ptr) })
+        .map(|index| {
+            let file = unsafe { dw_torrent_file(ptr, index) };
+            TaskFile {
+                index: file.index,
+                relative_path: PathBuf::from(read_string(file.path)),
+                size: Some(file.size),
+                selected: true,
+                segments: None,
+            }
+        })
+        .collect()
+}
+
+#[derive(Default)]
 pub(crate) struct TorrentEngine {
-    // 当前只解析元数据。启动 libtorrent session 时使用这里保存的配置。
-    max_downloads: usize,
+    session: Option<Arc<Session>>,
     download_rate_limit: u64,
 }
 
 impl TorrentEngine {
-    pub fn set_limits(&mut self, max_downloads: usize, download_rate_limit: u64) {
-        self.max_downloads = max_downloads;
+    pub fn set_rate(&mut self, download_rate_limit: u64) {
         self.download_rate_limit = download_rate_limit;
+        if let Some(session) = &self.session {
+            unsafe { dw_bt_rate(session.0.as_ptr(), self.native_rate()) };
+        }
     }
 
-    #[allow(dead_code)] // 接入 libtorrent session 后读取现有配置。
-    pub fn limits(&self) -> (usize, u64) {
-        (self.max_downloads, self.download_rate_limit)
+    fn native_rate(&self) -> i32 {
+        self.download_rate_limit.min(i32::MAX as u64) as i32
+    }
+
+    /// 在首个 BT 任务调度时创建共享会话。
+    pub(crate) fn start_task(&mut self) -> TaskResult<TorrentDownload> {
+        if self.session.is_none() {
+            let mut error = [0; 512];
+            let session = unsafe { dw_bt_open(error.as_mut_ptr(), error.len()) };
+            let session = NonNull::new(session).ok_or_else(|| native_failure(&error))?;
+            unsafe { dw_bt_rate(session.as_ptr(), self.native_rate()) };
+            self.session = Some(Arc::new(Session(session)));
+        }
+        Ok(TorrentDownload {
+            session: self.session.as_ref().expect("BT 会话已初始化").clone(),
+        })
     }
 
     /// 预览阶段读取种子或磁力链接，返回完整任务结构。
@@ -96,11 +454,6 @@ impl TorrentEngine {
             input(format!("libtorrent 解析失败：{reason}"))
         })?);
         let ptr = metadata.0.as_ptr();
-        let read_string = |value| {
-            unsafe { CStr::from_ptr(value) }
-                .to_string_lossy()
-                .into_owned()
-        };
         let id = read_string(unsafe { dw_torrent_id(ptr) });
         let v1 = read_string(unsafe { dw_torrent_v1(ptr) });
         if let Some(expected) = &params.task_id
@@ -113,24 +466,27 @@ impl TorrentEngine {
         let name = if name.is_empty() { id.clone() } else { name };
         let mut task = Task::draft(params, Protocol::Torrent, id, name);
         task.extents.btih = (!v1.is_empty()).then_some(v1);
-        for index in 0..unsafe { dw_torrent_file_count(ptr) } {
-            let file = unsafe { dw_torrent_file(ptr, index) };
-            let relative_path = PathBuf::from(read_string(file.path));
-            task.files.push(TaskFile {
-                index: file.index,
-                relative_path,
-                size: Some(file.size),
-                selected: true,
-                segments: None,
-            });
-        }
+        task.files = read_files(&metadata);
         task.total_size =
             (!task.files.is_empty()).then(|| task.files.iter().filter_map(|file| file.size).sum());
+        tracing::info!(magnet, files = task.files.len(), size = ?task.total_size, "libtorrent 解析完成，任务 {}", task.task_id);
         Ok(task)
     }
 
-    /// 任务调度接入前没有运行中的 session，控制由管理器同步保存。
-    pub fn control(_id: &str, _action: EngineControl) -> TaskResult<()> {
+    /// 调度器停止作业并收回句柄后，才允许删除其专用下载目录。
+    pub fn control(task: &Task, action: EngineControl) -> TaskResult<()> {
+        if matches!(action, EngineControl::Delete { delete_files: true })
+            && task.wrapper_path.is_some()
+        {
+            if task.directory.as_os_str().is_empty() {
+                return Err(input("BT 下载目录未解析"));
+            }
+            match fs::remove_dir_all(&task.directory) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(failed(error)),
+            }
+        }
         Ok(())
     }
 }

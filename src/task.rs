@@ -60,6 +60,7 @@ pub(crate) struct TaskFfi {
     pub completed_at: u64,
     pub is_directory: bool,
     pub deleted: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<TaskFileFfi>,
 }
 

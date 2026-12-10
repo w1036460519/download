@@ -97,6 +97,8 @@ pub(crate) struct Task {
     pub(crate) wrapper_path: Option<PathBuf>,
     /// 按原始文件索引保存的任务文件。
     pub(crate) files: Vec<TaskFile>,
+    /// 原始文件索引对应的 BT 已校验字节数，仅在内存中维护。
+    pub(crate) bt_file_progress: Vec<u64>,
     /// 协议专用恢复数据，与文件检查点同一事务保存。
     pub(crate) extents: TaskExtents,
     /// 按进度记录的下载和上传速率集合。
@@ -147,6 +149,7 @@ impl Task {
             sandbox_save_path: String::new(),
             wrapper_path: None,
             files: Vec::new(),
+            bt_file_progress: Vec::new(),
             extents: TaskExtents::default(),
             download_rate_history: Vec::new(),
             upload_rate_history: Vec::new(),
@@ -249,7 +252,6 @@ impl Task {
     }
 
     /// 按 0.1% 进度记录最近样本，完成时将每 20 槽聚合成 1 个归档点。
-    #[allow(dead_code)] // 调度线程接入后用于采样实时速率。
     pub(crate) fn sample_history(&mut self, rate: f64) {
         const REALTIME: usize = 1000;
         const ARCHIVE: usize = 50;
@@ -298,7 +300,14 @@ impl Task {
     pub(super) fn file_snapshot(&self, file: &TaskFile) -> TaskFileFfi {
         let mut result = file.snapshot(&self.task_id);
         result.full_path = self.file_path(file);
-        if self.protocol == Protocol::Http && result.downloaded.is_none() {
+        if self.protocol == Protocol::Torrent
+            && let Some(&bytes) = self.bt_file_progress.get(file.index as usize)
+        {
+            result.downloaded = Some(file.size.map_or(bytes, |size| bytes.min(size)));
+        }
+        if self.protocol == Protocol::Http
+            && (self.status == Status::Downloading || result.downloaded.is_none())
+        {
             result.downloaded = Some(self.total_done);
         }
         result

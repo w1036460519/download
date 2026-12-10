@@ -7,9 +7,13 @@ edition = "2024"
 crate-type = ["rlib", "cdylib", "staticlib"]
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "net"] }
 tokio-util = "0.7"
+tracing = "0.1"
+tracing-appender = "0.2"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "json"] }
 
 percent-encoding = "2"
 serde = { version = "1", features = ["derive"] }

@@ -109,6 +109,7 @@ impl TaskStore {
                 delete_files: row.get(21)?,
                 directory: Default::default(),
                 files: Vec::new(),
+                bt_file_progress: Vec::new(),
                 extents: TaskExtents::default(),
                 rate: -1.0,
             };

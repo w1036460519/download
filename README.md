@@ -1,6 +1,6 @@
 # 轻取 Rust 下载核心
 
-当前可以通过 Rust API 探测和下载 HTTP 文件。统一 C ABI、任务管理与持久化会在接入 App 时补齐。
+通过统一 JSON C ABI 提供 HTTP 与 BT 任务管理。Rust 调度器负责并发调度和 SQLite 持久化，BT 下载由 libtorrent 会话执行。
 
 ## 从哪里读代码
 

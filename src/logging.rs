@@ -1,0 +1,178 @@
+//! 日志
+
+use std::{
+    fmt, fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+    time::SystemTime,
+};
+
+use chrono::{DateTime, Duration, NaiveDate, Utc};
+use tracing::Dispatch;
+use tracing_appender::{
+    non_blocking::WorkerGuard,
+    rolling::{RollingFileAppender, Rotation},
+};
+use tracing_subscriber::fmt::{format::Writer, time::FormatTime};
+
+/// 日志文件名前缀。
+pub(crate) const PREFIX: &str = "download_engine_";
+/// 日志文件扩展名。
+const SUFFIX: &str = "jsonl";
+/// 保留30天的日志。
+const RETENTION_DAYS: i64 = 30;
+
+/// 服务初始化时创建日志会话，销毁时取出并释放。
+static LOG: Mutex<Option<LogSession>> = Mutex::new(None);
+
+struct LogSession {
+    /// 日志调度器。
+    dispatch: Dispatch,
+    /// 持有后台写盘线程的守卫，释放时尝试刷完队列中的日志。
+    _worker: WorkerGuard,
+    /// 文件清理按日期计算，空白日期也计入保留期。
+    retention: Retention,
+    /// 最近一次成功清理日志的日期。
+    cleaned_on: Option<NaiveDate>,
+}
+
+struct Retention {
+    /// 位于 Documents 下的应用日志目录。
+    directory: PathBuf,
+}
+
+impl Retention {
+    /// 删除早于保留边界的日志，只处理前缀、日期和扩展名都匹配的普通文件。
+    fn prune(&self, date: NaiveDate) -> io::Result<()> {
+        let cutoff = date - Duration::days(RETENTION_DAYS - 1);
+        for entry in fs::read_dir(&self.directory)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let day = name
+                .strip_prefix(PREFIX)
+                .and_then(|name| name.strip_prefix('.'))
+                .and_then(|name| name.rsplit_once('.'))
+                .filter(|(_, extension)| *extension == SUFFIX)
+                .map(|(date, _)| date)
+                .and_then(|day| NaiveDate::parse_from_str(day, "%Y-%m-%d").ok());
+            if day.is_some_and(|day| day < cutoff) {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 统一使用 UTC，日志时间与轮转日期对应。
+struct LogTime;
+
+impl FormatTime for LogTime {
+    fn format_time(&self, writer: &mut Writer<'_>) -> fmt::Result {
+        let now = DateTime::<Utc>::from(SystemTime::now());
+        write!(writer, "{}", now.format("%Y-%m-%d %H:%M:%S"))
+    }
+}
+
+/// 启用 UTC 每日轮转和后台写盘，打开失败时输出诊断信息。
+pub(crate) fn open(directory: &Path) {
+    let retention = Retention {
+        directory: directory.join("application/logs"),
+    };
+    let appender = RollingFileAppender::builder()
+        .rotation(Rotation::DAILY)
+        .filename_prefix(PREFIX)
+        .filename_suffix(SUFFIX)
+        .build(&retention.directory);
+    match appender {
+        Ok(appender) => {
+            // 审计队列满时施加背压，避免静默丢掉操作记录。
+            let (writer, worker) = tracing_appender::non_blocking::NonBlockingBuilder::default()
+                .lossy(false)
+                .finish(appender);
+            let subscriber = tracing_subscriber::fmt()
+                .json()
+                .flatten_event(true)
+                .with_timer(LogTime)
+                .with_target(false)
+                .with_writer(writer)
+                .finish();
+            *LOG.lock().unwrap_or_else(|error| error.into_inner()) = Some(LogSession {
+                dispatch: Dispatch::new(subscriber),
+                _worker: worker,
+                retention,
+                cleaned_on: None,
+            });
+        }
+        Err(error) => {
+            let _ = writeln!(io::stderr().lock(), "无法打开日志：{error}");
+        }
+    }
+}
+
+/// 结束日志会话，等待后台写盘守卫处理未写完的日志。
+pub(crate) fn close() {
+    LOG.lock().unwrap_or_else(|error| error.into_inner()).take();
+}
+
+/// 为执行入口取得当前会话的订阅器。
+pub(crate) fn dispatch() -> Dispatch {
+    static FALLBACK: OnceLock<Dispatch> = OnceLock::new();
+    let date = DateTime::<Utc>::from(SystemTime::now()).date_naive();
+    let mut log = LOG.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(log) = log.as_mut() {
+        // 每天首次清理时记录，失败后保留下次重试的机会。
+        if log.cleaned_on != Some(date) {
+            match log.retention.prune(date) {
+                Ok(()) => log.cleaned_on = Some(date),
+                Err(error) => {
+                    let _ = writeln!(io::stderr().lock(), "清理日志失败：{error}");
+                }
+            }
+        }
+        return log.dispatch.clone();
+    }
+    FALLBACK
+        .get_or_init(|| {
+            Dispatch::new(
+                tracing_subscriber::fmt()
+                    .with_timer(LogTime)
+                    .with_max_level(tracing::Level::WARN)
+                    .with_writer(io::stderr)
+                    .finish(),
+            )
+        })
+        .clone()
+}
+
+/// 为同步入口绑定订阅器，业务代码可直接使用 tracing 宏。
+pub(crate) fn with_logging<T>(work: impl FnOnce() -> T) -> T {
+    tracing::dispatcher::with_default(&dispatch(), work)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prunes_files_older_than_thirty_calendar_days() {
+        let temp = tempfile::tempdir().unwrap();
+        let retention = Retention {
+            directory: temp.path().to_owned(),
+        };
+        let date = |day| NaiveDate::from_ymd_opt(2026, 1, day).unwrap();
+        let oldest = temp.path().join(format!("{PREFIX}.2026-01-01.{SUFFIX}"));
+        fs::write(&oldest, []).unwrap();
+        let boundary = temp.path().join(format!("{PREFIX}.2026-01-02.{SUFFIX}"));
+        fs::write(&boundary, []).unwrap();
+        retention.prune(date(30)).unwrap();
+        assert!(oldest.exists());
+        retention.prune(date(31)).unwrap();
+        assert!(!oldest.exists());
+        assert!(boundary.exists());
+    }
+}

@@ -1,0 +1,64 @@
+//! 服务返回给 App 的响应模型。
+
+use serde::Serialize;
+
+use crate::{
+    manager::{TaskResult, task::Task},
+    task::TaskFileFfi,
+};
+
+#[derive(Serialize)]
+pub(crate) struct ParsedTaskFfi {
+    task_id: String,
+    name: String,
+    total_size: Option<u64>,
+    supports_range: bool,
+    files: Vec<TaskFileFfi>,
+}
+
+impl From<Task> for ParsedTaskFfi {
+    fn from(parsed: Task) -> Self {
+        let files = parsed
+            .files
+            .iter()
+            .map(|file| file.snapshot(&parsed.task_id))
+            .collect();
+        Self {
+            task_id: parsed.task_id,
+            name: parsed.name,
+            total_size: parsed.total_size,
+            supports_range: parsed.supports_range,
+            files,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct ApiResponse<T> {
+    code: u8,
+    msg: String,
+    data: Option<T>,
+}
+
+impl<T> From<TaskResult<T>> for ApiResponse<T> {
+    fn from(result: TaskResult<T>) -> Self {
+        match result {
+            Ok(data) => Self {
+                code: 0,
+                msg: String::new(),
+                data: Some(data),
+            },
+            Err((code, msg)) => Self {
+                code,
+                msg,
+                data: None,
+            },
+        }
+    }
+}
+
+impl<T> ApiResponse<T> {
+    pub fn error(&self) -> Option<(u8, &str)> {
+        (self.code != 0).then_some((self.code, self.msg.as_str()))
+    }
+}

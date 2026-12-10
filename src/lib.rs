@@ -3,6 +3,7 @@
 pub mod http;
 
 mod ffi;
+mod logging;
 mod manager;
 mod service;
 mod task;
