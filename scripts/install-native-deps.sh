@@ -21,5 +21,12 @@ for target in $TARGETS; do
       export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
       ;;
   esac
-  ".vcpkg/vcpkg" install --triplet "$triplet" --overlay-triplets=scripts/vcpkg-triplets
+  # 清单模式的安装树按目标隔离，避免下一个 triplet 改动上一个的安装计划。
+  install_root="vcpkg_installed/$target"
+  ".vcpkg/vcpkg" install --triplet "$triplet" --overlay-triplets=scripts/vcpkg-triplets \
+    --x-install-root="$install_root"
+  if [[ ! -f "$install_root/$triplet/include/libtorrent/version.hpp" ]]; then
+    echo "Missing libtorrent headers for $target in $install_root/$triplet" >&2
+    exit 1
+  fi
 done

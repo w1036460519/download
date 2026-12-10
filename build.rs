@@ -16,15 +16,21 @@ fn main() {
 
     let target = env::var("TARGET").expect("Cargo target");
     let triplet = env::var("VCPKG_TARGET_TRIPLET").unwrap_or_else(|_| triplet(&target).to_owned());
-    let installed = env::var_os("VCPKG_INSTALLED_DIR")
+    let install_root = env::var_os("VCPKG_INSTALLED_DIR");
+    let installed = install_root
+        .as_ref()
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("vcpkg_installed"))
         .join(&triplet);
     let local = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap())
         .join("../../self/download/download_wrapper");
     let manual = env::var_os("LIBTORRENT_DIR").map(PathBuf::from);
-    let adjacent = target.ends_with("-apple-darwin")
-        && !installed.join("include/libtorrent/version.hpp").is_file();
+    let adjacent = install_root.is_none()
+        && target.ends_with("-apple-darwin")
+        && !installed.join("include/libtorrent/version.hpp").is_file()
+        && local
+            .join("build-libtorrent/macos-universal/include/libtorrent/version.hpp")
+            .is_file();
     let torrent = manual.clone().unwrap_or_else(|| {
         if adjacent {
             local.join("build-libtorrent/macos-universal")
@@ -36,7 +42,7 @@ fn main() {
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             if adjacent {
-                local.join("vcpkg_installed").join(triplet)
+                local.join("vcpkg_installed").join(&triplet)
             } else {
                 installed
             }
@@ -44,7 +50,7 @@ fn main() {
 
     assert!(
         torrent.join("include/libtorrent/version.hpp").is_file(),
-        "libtorrent headers not found at {}. Install vcpkg dependencies or set LIBTORRENT_DIR.",
+        "libtorrent headers not found for {target} ({triplet}) at {}. Install vcpkg dependencies or set LIBTORRENT_DIR.",
         torrent.display()
     );
     assert!(
