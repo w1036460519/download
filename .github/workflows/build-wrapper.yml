@@ -1,4 +1,4 @@
-name: Build Rust wrapper
+name: build download
 
 on:
   workflow_dispatch:
@@ -44,23 +44,11 @@ jobs:
           for target in $TARGETS; do
             rustup target add "$target"
           done
-      - name: Fetch native dependency tooling
-        uses: actions/checkout@v7
-        with:
-          repository: microsoft/vcpkg
-          ref: 771b0a2e7c473c3a6bee56553be4d5bb32bb653c
-          path: .vcpkg
-      - name: Bootstrap vcpkg on Windows
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: ./.vcpkg/bootstrap-vcpkg.bat -disableMetrics
-      - name: Bootstrap vcpkg
-        if: runner.os != 'Windows'
+      - name: Fetch libtorrent dependencies from Release
         shell: bash
-        run: .vcpkg/bootstrap-vcpkg.sh -disableMetrics
-      - name: Install libtorrent
-        shell: bash
-        run: bash scripts/install-native-deps.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/torrent-release.py fetch $TARGETS
       - name: Test host
         if: matrix.name == 'linux-x64'
         env:

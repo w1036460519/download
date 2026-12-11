@@ -1,0 +1,85 @@
+name: build torrent
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macos-universal, os: macos-latest, targets: "aarch64-apple-darwin x86_64-apple-darwin"}
+          - { name: ios-arm64, os: macos-latest, targets: aarch64-apple-ios}
+          - { name: ios-simulator-universal, os: macos-latest, targets: "aarch64-apple-ios-sim x86_64-apple-ios"}
+          - { name: android-arm64, os: ubuntu-latest, targets: aarch64-linux-android}
+          - { name: android-x64, os: ubuntu-latest, targets: x86_64-linux-android}
+          - { name: linux-x64, os: ubuntu-latest, targets: x86_64-unknown-linux-gnu}
+          - { name: linux-arm64, os: ubuntu-24.04-arm, targets: aarch64-unknown-linux-gnu}
+          - { name: windows-x64, os: windows-latest, targets: x86_64-pc-windows-msvc, msvc: amd64 }
+          - { name: windows-arm64, os: windows-11-arm, targets: aarch64-pc-windows-msvc, msvc: arm64 }
+    runs-on: ${{ matrix.os }}
+    env:
+      TARGETS: ${{ matrix.targets }}
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+      IPHONEOS_DEPLOYMENT_TARGET: "16.3"
+    steps:
+      - uses: actions/checkout@v7
+      - name: Prepare MSVC
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.msvc }}
+      - name: Fetch native dependency tooling
+        uses: actions/checkout@v7
+        with:
+          repository: microsoft/vcpkg
+          ref: 771b0a2e7c473c3a6bee56553be4d5bb32bb653c
+          path: .vcpkg
+      - name: Bootstrap vcpkg on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./.vcpkg/bootstrap-vcpkg.bat -disableMetrics
+      - name: Bootstrap vcpkg
+        if: runner.os != 'Windows'
+        shell: bash
+        run: .vcpkg/bootstrap-vcpkg.sh -disableMetrics
+      - name: Install libtorrent
+        shell: bash
+        run: bash scripts/install-native-deps.sh
+      - name: Package native dependencies
+        shell: bash
+        run: python scripts/torrent-release.py pack $TARGETS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: torrent-${{ matrix.name }}
+          path: native-dist/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: torrent-release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: torrent-*
+          path: native-dist
+          merge-multiple: true
+      - name: Publish native dependencies
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$(python scripts/torrent-release.py tag)"
+          gh release create "$tag" native-dist/*.tar.gz --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "$tag" --notes "Prebuilt libtorrent, Boost and OpenSSL targets." --latest=false

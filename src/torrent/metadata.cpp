@@ -17,6 +17,8 @@
 #include <libtorrent/torrent_info.hpp>
 #include <libtorrent/version.hpp>
 #include <libtorrent/session.hpp>
+#include <libtorrent/write_resume_data.hpp>
+#include <libtorrent/announce_entry.hpp>
 #include <libtorrent/alert_types.hpp>
 
 namespace lt = libtorrent;
@@ -33,6 +35,7 @@ struct Metadata {
     std::string v1;
     std::string name;
     std::vector<File> files;
+    std::vector<char> torrent;
 };
 
 lt::settings_pack session_settings() {
@@ -197,7 +200,7 @@ void dw_bt_rate(void* session, int rate) noexcept {
     }
 }
 
-void* dw_bt_add(void* session, const char* source, bool magnet, const char* directory,
+void* dw_bt_add(void* session, const char* source, bool magnet, const char* magnet_hint, const char* directory,
                 const std::uint32_t* selected, std::size_t count,
                 char* error, std::size_t capacity) noexcept {
     try {
@@ -210,9 +213,17 @@ void* dw_bt_add(void* session, const char* source, bool magnet, const char* dire
             copy_error(error, capacity, ec.message().c_str());
             return nullptr;
         }
+        if (!magnet && magnet_hint) {
+            // 归档种子不包含磁力链接指定的 x.pe。
+            auto hints = lt::parse_magnet_uri(magnet_hint, ec);
+            if (!ec) params.peers = std::move(hints.peers);
+            ec.clear();
+        }
         params.save_path = directory;
         params.flags &= ~(lt::torrent_flags::auto_managed | lt::torrent_flags::paused);
         params.flags |= lt::torrent_flags::duplicate_is_error;
+        if (magnet)
+            params.flags |= lt::torrent_flags::upload_mode | lt::torrent_flags::default_dont_download;
         if (params.ti && count != 0) {
 #if LIBTORRENT_VERSION_NUM >= 20100
             const auto& files = params.ti->layout();
@@ -278,6 +289,15 @@ int dw_bt_poll(void* torrent, TorrentStatusView* result, void** metadata,
             if (const auto info = handle.torrent_file()) {
                 auto files = std::make_unique<Metadata>();
                 collect_files(*files, *info);
+                lt::add_torrent_params params;
+                params.ti = std::make_shared<lt::torrent_info>(*info);
+                for (const auto& tracker : handle.trackers()) {
+                    params.trackers.push_back(tracker.url);
+                    params.tracker_tiers.push_back(tracker.tier);
+                }
+                const auto seeds = handle.url_seeds();
+                params.url_seeds.assign(seeds.begin(), seeds.end());
+                files->torrent = lt::write_torrent_file_buf(params, lt::write_flags::allow_missing_piece_layer);
                 *metadata = files.release();
             }
         }
@@ -301,6 +321,12 @@ int dw_bt_poll(void* torrent, TorrentStatusView* result, void** metadata,
         copy_error(error, capacity, "无法读取 BT 下载状态");
     }
     return -1;
+}
+
+const char* dw_bt_metadata_bytes(const void* metadata, std::size_t* size) noexcept {
+    const auto& torrent = static_cast<const Metadata*>(metadata)->torrent;
+    *size = torrent.size();
+    return torrent.data();
 }
 
 int dw_bt_tracker_error(void* session, void* torrent, char* code, std::size_t capacity) noexcept {

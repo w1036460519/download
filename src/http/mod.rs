@@ -20,6 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{sync::Semaphore, task::JoinSet};
+use tracing::instrument::WithSubscriber;
 
 pub use tokio_util::sync::CancellationToken;
 pub use types::{Checkpoint, Download, DownloadError, Metadata, Outcome};
@@ -357,7 +358,7 @@ impl HttpEngine {
             );
             let part_slots = part_slots.clone();
             workers.spawn(
-                tracing::instrument::WithSubscriber::with_current_subscriber(async move {
+                async move {
                     let mut offset = range.start;
                     let _slot = match permit(&part_slots, &token).await {
                         Ok(slot) => slot,
@@ -374,7 +375,8 @@ impl HttpEngine {
                         "分片作业结束"
                     );
                     (range.start..offset, result)
-                }),
+                }
+                .with_subscriber(crate::logging::dispatch()),
             );
         }
         let mut failure = None;

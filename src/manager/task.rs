@@ -93,7 +93,7 @@ pub(crate) struct Task {
     pub(crate) resolved_torrent_path: Option<PathBuf>,
     /// App 路径映射键，默认使用 document。
     pub(crate) sandbox_save_path: String,
-    /// 重名时实际创建的包装目录。
+    /// None 表示未分配，空路径表示已分配至下载根目录，其他值是包装目录。
     pub(crate) wrapper_path: Option<PathBuf>,
     /// 按原始文件索引保存的任务文件。
     pub(crate) files: Vec<TaskFile>,
@@ -182,7 +182,10 @@ impl Task {
             .and_then(|root| {
                 self.wrapper_path.as_ref().map_or_else(
                     || Some(root.clone()),
-                    |subdir| valid_relative(subdir).then(|| root.join(subdir)),
+                    |subdir| {
+                        (subdir.as_os_str().is_empty() || valid_relative(subdir))
+                            .then(|| root.join(subdir))
+                    },
                 )
             })
             .unwrap_or_default();

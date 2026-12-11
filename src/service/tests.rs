@@ -10,6 +10,7 @@ use std::{
 };
 
 fn response(mut socket: TcpStream, data: &[u8]) -> std::io::Result<()> {
+    socket.set_nonblocking(false)?;
     socket.set_read_timeout(Some(Duration::from_secs(2)))?;
     socket.set_write_timeout(Some(Duration::from_secs(2)))?;
     let mut reader = BufReader::new(&socket);
@@ -153,7 +154,18 @@ fn http_scheduler_starts_pauses_and_resumes_without_overwriting_files() {
 
 #[test]
 fn torrent_downloads_from_web_seed_and_removes_its_files() {
+    check_torrent_storage(false);
+    check_torrent_storage(true);
+}
+
+fn check_torrent_storage(collision: bool) {
     let temp = tempfile::tempdir().unwrap();
+    let directory = temp.path().join("download");
+    fs::create_dir(&directory).unwrap();
+    let existing = directory.join("payload.bin");
+    if collision {
+        fs::write(&existing, b"existing").unwrap();
+    }
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let url = format!("http://{}/payload.bin", listener.local_addr().unwrap());
@@ -208,7 +220,7 @@ fn torrent_downloads_from_web_seed_and_removes_its_files() {
         network_type: 1,
         allow_mobile_data: false,
     };
-    let service = Service::start(config, |_| CString::default()).unwrap();
+    let service = Service::start(config.clone(), |_| CString::default()).unwrap();
     let mut params = TaskParams {
         app_id: "test".into(),
         protocol: Some(Protocol::Torrent),
@@ -225,9 +237,26 @@ fn torrent_downloads_from_web_seed_and_removes_its_files() {
     assert_eq!(task.downloaded, 5);
     assert_eq!(task.files[0].downloaded, Some(5));
     let path = task.files[0].full_path.as_ref().unwrap();
+    let expected = if collision {
+        directory.join("payload (1)/payload.bin")
+    } else {
+        existing.clone()
+    };
+    assert_eq!(path, &expected);
     assert_eq!(fs::read(path).unwrap(), b"hello");
+    if collision {
+        assert_eq!(fs::read(&existing).unwrap(), b"existing");
+    }
+    drop(service);
+    let service = Service::start(config, |_| CString::default()).unwrap();
+    let restored = service.get_task(params.clone()).unwrap();
+    assert_eq!(restored.files[0].full_path.as_ref(), Some(&expected));
     params.delete_files = true;
     service.delete_task(params).unwrap();
     assert!(!path.exists());
+    assert!(directory.is_dir());
+    if collision {
+        assert_eq!(fs::read(&existing).unwrap(), b"existing");
+    }
     server.join().unwrap();
 }

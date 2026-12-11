@@ -17,7 +17,7 @@ use tracing::instrument::WithSubscriber;
 use super::{Manager, Task, TaskKey, TaskResult, failed, now, task_key, valid_relative};
 use crate::{
     http::{CancellationToken, DownloadError, Metadata},
-    manager::task::Status,
+    manager::task::{Status, TorrentLocation},
     task::{Protocol, TaskFile, cover},
     torrent::LiveTorrent,
 };
@@ -174,7 +174,7 @@ impl Manager {
         }
     }
 
-    /// http 开始探测
+    /// http 探测
     fn start_probe(&mut self, runtime: &Handle, mut task: Task) -> TaskResult<()> {
         let key = task_key(&task);
         let url = reqwest::Url::parse(&task.task_id).map_err(failed)?;
@@ -183,8 +183,10 @@ impl Manager {
         let token = cancel.clone();
         task.status = Status::Resolving;
         self.commit_run(task)?;
-        let job =
-            runtime.spawn(async move { engine.probe(url, &token).await }.with_current_subscriber());
+        let job = runtime.spawn(
+            async move { engine.probe(url, &token).await }
+                .with_subscriber(crate::logging::dispatch()),
+        );
         self.running.insert(
             key,
             Run {
@@ -196,7 +198,7 @@ impl Manager {
         Ok(())
     }
 
-    /// 保存下载中状态和目标文件信息，后台作业负责下载与写盘。
+    /// http 下载
     fn start_transfer(&mut self, runtime: &Handle, mut task: Task) -> TaskResult<()> {
         let key = task_key(&task);
         let written = Arc::new(AtomicU64::new(task.total_done));
@@ -248,31 +250,43 @@ impl Manager {
         }
         let key = task_key(&task);
         let download = self.torrent.start_task()?;
-        if task.wrapper_path.is_none() {
-            // 单独的目录可防止不同种子中同名文件互相覆盖。
-            fs::create_dir_all(&task.directory).map_err(failed)?;
-            for number in 0.. {
-                let name = if number == 0 {
-                    format!("bt-{}", task.task_id)
-                } else {
-                    format!("bt-{} ({number})", task.task_id)
+        if task.resolved_torrent_path.is_none() {
+            // 归档写成功但任务还没落库时，重启可以从已校验的种子恢复。
+            let location = TorrentLocation::new(&task.task_id);
+            if let Some(path) = location.resolve(&self.config).filter(|path| path.is_file()) {
+                let params = crate::task::TaskParams {
+                    app_id: task.client_id.clone(),
+                    task_id: Some(task.task_id.clone()),
+                    torrent_path: Some(path.clone()),
+                    ..Default::default()
                 };
-                let directory = task.directory.join(&name);
-                match fs::create_dir(&directory) {
-                    Ok(()) => {
-                        task.wrapper_path = Some(PathBuf::from(name));
-                        task.directory = directory;
-                        break;
+                match crate::torrent::TorrentEngine::parse_task(&params) {
+                    Ok(parsed) => {
+                        task.name = parsed.name;
+                        task.files = parsed.files;
+                        task.total_size = parsed.total_size;
+                        task.resolved_torrent_path = Some(path);
+                        task.torrent_path = Some(location);
+                        tracing::info!("已恢复归档的磁力元数据，任务 {}", task.task_id);
                     }
-                    Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-                    Err(error) => return Err(failed(error)),
+                    Err((_, error)) => {
+                        tracing::warn!(%error, "磁力元数据归档不可用，将重新解析，任务 {}", task.task_id)
+                    }
                 }
             }
         }
-        task.status = if task.files.is_empty() {
-            Status::Resolving
+        let archive = if task.resolved_torrent_path.is_none() {
+            let path = TorrentLocation::new(&task.task_id)
+                .resolve(&self.config)
+                .ok_or_else(|| failed("无法定位磁力元数据归档目录"))?;
+            task.status = Status::Resolving;
+            Some(path)
         } else {
-            Status::Downloading
+            if task.wrapper_path.is_none() {
+                self.prepare_torrent_path(&mut task)?;
+            }
+            task.status = Status::Downloading;
+            None
         };
         task.message.clear();
         task.rate = 0.0;
@@ -286,14 +300,17 @@ impl Manager {
         let token = cancel.clone();
         let job = runtime.spawn(
             async move {
-                if let Err((_, error)) = download.run(&mut task, token, progress, live).await {
+                if let Err((_, error)) = download
+                    .run(&mut task, token, progress, live, archive)
+                    .await
+                {
                     tracing::warn!(%error, "BT 下载失败，任务 {}", task.task_id);
                     task.status = Status::Error;
                     task.message = error;
                 }
                 task
             }
-            .with_current_subscriber(),
+            .with_subscriber(crate::logging::dispatch()),
         );
         self.running.insert(
             key,
@@ -309,6 +326,88 @@ impl Manager {
                 },
             },
         );
+        Ok(())
+    }
+
+    /// 先为文件清单分配落盘路径，再由调用方落库并启动正文下载。
+    fn prepare_torrent_path(&self, task: &mut Task) -> TaskResult<()> {
+        fs::create_dir_all(&task.directory).map_err(failed)?;
+        let mut roots = Vec::new();
+        for file in &task.files {
+            if !valid_relative(&file.relative_path) {
+                return Err(failed("种子文件路径无效"));
+            }
+            let root = file.relative_path.components().next().expect("已验证路径");
+            roots.push(root.as_os_str());
+        }
+        if roots.is_empty() {
+            return Err(failed("种子没有可下载文件"));
+        }
+        roots.sort_unstable();
+        roots.dedup();
+
+        let mut conflict = false;
+        for root in roots {
+            let path = task.directory.join(root);
+            let exists = path_entry_exists(&path).map_err(failed)?;
+            let reserved = self.tasks.values().any(|other| {
+                other.wrapper_path.is_some()
+                    && other.files.iter().any(|file| {
+                        other
+                            .file_path(file)
+                            .is_some_and(|saved| saved.starts_with(&path))
+                    })
+            });
+            if exists || reserved {
+                tracing::info!(path = %path.display(), "BT 目标路径冲突，任务 {}", task.task_id);
+                conflict = true;
+                break;
+            }
+        }
+        if conflict {
+            let name = Path::new(&task.name);
+            let base = if valid_relative(name) && name.components().count() == 1 {
+                if task.files.len() == 1 && task.files[0].relative_path.components().count() == 1 {
+                    name.file_stem()
+                        .unwrap_or(name.as_os_str())
+                        .to_string_lossy()
+                } else {
+                    name.as_os_str().to_string_lossy()
+                }
+            } else {
+                task.task_id.as_str().into()
+            };
+            let marker = crate::torrent::owner_marker(task);
+            let owner = crate::torrent::directory_owner(task);
+            for index in 1_u64.. {
+                let wrapper = PathBuf::from(format!("{base} ({index})"));
+                let path = task.directory.join(&wrapper);
+                match fs::create_dir(&path) {
+                    Ok(()) => {
+                        if let Err(error) = fs::write(path.join(&marker), &owner) {
+                            let _ = fs::remove_dir(&path);
+                            return Err(failed(error));
+                        }
+                    }
+                    Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                        // 落库前中断时，认领本任务已经创建的目录。
+                        if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir())
+                            || fs::read(path.join(&marker)).as_deref().ok()
+                                != Some(owner.as_bytes())
+                        {
+                            continue;
+                        }
+                    }
+                    Err(error) => return Err(failed(error)),
+                }
+                task.directory = path;
+                task.wrapper_path = Some(wrapper);
+                break;
+            }
+        } else {
+            task.wrapper_path = Some(PathBuf::new());
+        }
+        tracing::info!(path = %task.directory.display(), "BT 下载路径已分配，任务 {}", task.task_id);
         Ok(())
     }
 
@@ -370,19 +469,17 @@ impl Manager {
             let rate = bytes.saturating_sub(*previous) as f64 / elapsed;
             *previous = bytes;
             *sampled_at = Instant::now();
-            let LiveTorrent {
-                metadata,
-                file_progress,
-            } = torrent_progress
-                .as_ref()
-                .map(|live| {
-                    std::mem::take(&mut *live.lock().unwrap_or_else(|error| error.into_inner()))
-                })
-                .unwrap_or_default();
-            if let Some(files) = file_progress {
-                task.bt_file_progress = files;
+            if let Some(live) = torrent_progress {
+                if let Some(files) = live
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .file_progress
+                    .take()
+                {
+                    task.bt_file_progress = files;
+                }
             }
-            if task.total_done == bytes && task.rate == rate && metadata.is_none() {
+            if task.total_done == bytes && task.rate == rate {
                 continue;
             }
             task.rate = rate;
@@ -390,15 +487,6 @@ impl Manager {
             task.total_done = bytes;
             task.modified_at = now().max(task.modified_at.saturating_add(1));
             task.sample_history(rate);
-            if let Some((name, files)) = metadata {
-                task.status = Status::Downloading;
-                task.name = name;
-                task.total_size = Some(files.iter().filter_map(|file| file.size).sum());
-                task.files = files;
-                if let Err(error) = self.store.save(task) {
-                    tracing::warn!(%error, "保存 BT 元数据失败，任务 {}", task.task_id);
-                }
-            }
             if let Some(sink) = &self.task_events {
                 sink(task.snapshot(false, false));
             }
@@ -490,6 +578,14 @@ impl Manager {
             self.emit_task_change(&task, false);
             self.tasks.insert(key.clone(), task);
         }
+    }
+}
+
+fn path_entry_exists(path: &Path) -> std::io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
     }
 }
 

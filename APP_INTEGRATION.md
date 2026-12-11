@@ -25,10 +25,12 @@ Flutter 用 Arena 分配输入字符串，Rust 在同步调用期间借用。Rus
 `Documents/torrent/<infohash>.torrent` 后再入库。SQLite 的 `torrent_path`
 保存 `sandbox_torrent_path`、`wrapper_path` 和 `file_path`，启动时重新解析。
 
-添加和继续将任务置为队列中。调度器统一分配 HTTP 与 BT 并发名额，两个引擎分别应用下载限速。BT 作业使用独立的任务目录，重新启动时由 libtorrent 校验已落盘的数据。
+添加和继续将任务置为队列中。调度器统一分配 HTTP 与 BT 并发名额，两个引擎分别应用下载限速。磁力链接先解析并归档元数据，再确定实际下载目录。BT 文件无重名时直接写入下载目录，有冲突时创建包装目录。数据库中的 `wrapper_path` 为 null 时尚未分配，空字符串表示已经分配至下载目录，其他值是包装目录。恢复时复用该结果，由 libtorrent 校验已落盘的数据。
 
 ## 工作目录和原生依赖
 
 映射键 `document` 指向 App Documents 目录。数据库位于 `document/application/db/tasks.sqlite3`，日志位于 `document/application/logs`。引擎内部固定 HTTP 单任务最多同时请求 10 个分片。
 
-BT 解析依赖 libtorrent。Actions 使用 `vcpkg.json` 安装原生依赖。本地可使用已安装到 `vcpkg_installed` 的对应 triplet，或者用 `LIBTORRENT_DIR` 和 `LIBTORRENT_DEPS_DIR` 指定 libtorrent 与 Boost/OpenSSL 的预编译目录。
+BT 解析和下载依赖 libtorrent。版本由 `vcpkg.json` 中的 libtorrent override 决定。手动运行 **build torrent**，按 Cargo 目标构建 libtorrent、Boost 和 OpenSSL，发布至 `torrent-v<版本>`。升级时更新 override；若当前 vcpkg baseline 尚未收录目标版本，再更新 baseline 和构建工作流中的 vcpkg checkout。
+
+**build download** 从同仓库 Release 下载对应的预编译包，再编译 Rust 和 C++ 桥接层。本地也可运行 `python3 scripts/torrent-release.py fetch <Cargo 目标>` 同步依赖，Cargo 构建时将 `VCPKG_INSTALLED_DIR` 指向 `vcpkg_installed/<Cargo 目标>`。也可以通过 `LIBTORRENT_DIR` 和 `LIBTORRENT_DEPS_DIR` 指定其他预编译目录。
