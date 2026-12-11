@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 
@@ -81,6 +82,9 @@ def fetch(targets: list[str]) -> None:
 
 
 def main() -> None:
+    # Windows runner 重定向输出时可能使用 CP1252。
+    sys.stdout.reconfigure(encoding='utf-8', errors='backslashreplace')
+    sys.stderr.reconfigure(encoding='utf-8', errors='backslashreplace')
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('operation', choices=('tag', 'pack', 'fetch'))
     parser.add_argument('targets', nargs='*')

@@ -28,6 +28,11 @@ jobs:
       IPHONEOS_DEPLOYMENT_TARGET: "16.3"
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.x'
+          check-latest: true
+          allow-prereleases: false
       - name: Prepare MSVC
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
@@ -69,6 +74,11 @@ jobs:
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.x'
+          check-latest: true
+          allow-prereleases: false
       - uses: actions/download-artifact@v8
         with:
           pattern: torrent-*

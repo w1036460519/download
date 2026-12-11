@@ -151,6 +151,11 @@ pub(crate) struct TorrentDownload {
     session: Arc<Session>,
 }
 
+pub(crate) enum TorrentSource {
+    Seed(PathBuf),
+    Magnet { archive: PathBuf },
+}
+
 impl TorrentDownload {
     pub(crate) async fn run(
         self,
@@ -158,19 +163,20 @@ impl TorrentDownload {
         cancel: CancellationToken,
         written: Arc<AtomicU64>,
         live: Arc<Mutex<LiveTorrent>>,
-        archive: Option<PathBuf>,
+        source: TorrentSource,
     ) -> TaskResult<()> {
         if cancel.is_cancelled() {
             return Ok(());
         }
-        let magnet = task.resolved_torrent_path.is_none();
-        let source = if let Some(path) = &task.resolved_torrent_path {
-            path.to_str()
-        } else {
-            task.magnet_url.as_deref()
-        }
-        .ok_or_else(|| input("缺少可用的 BT 下载来源"))?;
-        let source = CString::new(source).map_err(failed)?;
+        let (source, archive) = match &source {
+            TorrentSource::Seed(path) => (path.to_str(), None),
+            TorrentSource::Magnet { archive } => {
+                (task.magnet_url.as_deref(), Some(archive.as_path()))
+            }
+        };
+        let magnet = archive.is_some();
+        let source =
+            CString::new(source.ok_or_else(|| input("缺少可用的 BT 下载来源"))?).map_err(failed)?;
         let hint = task
             .magnet_url
             .as_deref()
@@ -227,15 +233,7 @@ impl TorrentDownload {
         .map_err(failed)??;
 
         tracing::info!("已加入 libtorrent 会话，任务 {}", task.task_id);
-        let result = Self::poll(
-            task,
-            &cancel,
-            &written,
-            &live,
-            &mut active,
-            archive.as_deref(),
-        )
-        .await;
+        let result = Self::poll(task, &cancel, &written, &live, &mut active, archive).await;
         let cleanup = tokio::task::spawn_blocking(move || active.remove())
             .await
             .map_err(failed)?;
@@ -313,7 +311,6 @@ impl TorrentDownload {
                     task.total_size = Some(task.files.iter().filter_map(|file| file.size).sum());
                     task.torrent_path =
                         Some(crate::manager::task::TorrentLocation::new(&task.task_id));
-                    task.resolved_torrent_path = Some(archive.to_owned());
                     task.status = Status::Queued;
                     tracing::info!(
                         files = task.files.len(),
@@ -478,6 +475,49 @@ impl TorrentEngine {
             (Some(_), None) => Err(input("种子源路径必须为绝对路径")),
             (None, Some(magnet)) => Ok((Self::parse_bytes(params, magnet.as_bytes(), true)?, None)),
             _ => Err(input("请提供磁力链接或种子文件")),
+        }
+    }
+
+    /// 通过磁力的 infohash 查找归档，校验内容后复用元数据，保留原任务标识。
+    pub(crate) fn restore_metadata(task: &mut Task, documents: &std::path::Path) {
+        let hashes = [Some(task.task_id.clone()), task.extents.btih.clone()];
+        for hash in hashes.into_iter().flatten() {
+            let location = crate::manager::task::TorrentLocation::new(&hash);
+            let Some(path) = location.resolve_in_documents(documents) else {
+                continue;
+            };
+            if !path.is_file() {
+                continue;
+            }
+            let params = TaskParams {
+                app_id: task.client_id.clone(),
+                task_id: Some(task.task_id.clone()),
+                torrent_path: Some(path.clone()),
+                ..Default::default()
+            };
+            match Self::parse_task(&params) {
+                Ok(parsed) if !parsed.files.is_empty() => {
+                    if task.files.is_empty() {
+                        task.files = parsed.files;
+                        task.name = parsed.name;
+                        task.total_size = parsed.total_size;
+                    }
+                    if task.extents.btih.is_none() {
+                        task.extents.btih = if task.task_id == parsed.task_id {
+                            parsed.extents.btih
+                        } else {
+                            Some(parsed.task_id)
+                        };
+                    }
+                    task.torrent_path = Some(location);
+                    tracing::info!("已复用归档种子，任务 {}", task.task_id);
+                    return;
+                }
+                Ok(_) => tracing::warn!("归档种子无文件，任务 {}", task.task_id),
+                Err((_, error)) => {
+                    tracing::warn!(%error, "归档种子不可用，将通过磁力解析，任务 {}", task.task_id);
+                }
+            }
         }
     }
 

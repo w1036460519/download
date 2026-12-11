@@ -44,6 +44,11 @@ jobs:
           for target in $TARGETS; do
             rustup target add "$target"
           done
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.x'
+          check-latest: true
+          allow-prereleases: false
       - name: Fetch libtorrent dependencies from Release
         shell: bash
         env:

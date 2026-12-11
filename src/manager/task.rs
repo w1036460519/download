@@ -60,6 +60,10 @@ impl TorrentLocation {
 
     /// 把持久化路径定位到当前 Documents，拒绝不合法的组合。
     pub(crate) fn resolve(&self, config: &Config) -> Option<PathBuf> {
+        self.resolve_in_documents(config.documents_dir()?)
+    }
+
+    pub(crate) fn resolve_in_documents(&self, documents: &std::path::Path) -> Option<PathBuf> {
         if self.sandbox_torrent_path != "document"
             || self.wrapper_path != "torrent"
             || !self
@@ -69,12 +73,7 @@ impl TorrentLocation {
         {
             return None;
         }
-        Some(
-            config
-                .documents_dir()?
-                .join(&self.wrapper_path)
-                .join(&self.file_path),
-        )
+        Some(documents.join(&self.wrapper_path).join(&self.file_path))
     }
 }
 
@@ -89,8 +88,6 @@ pub(crate) struct Task {
     pub(crate) magnet_url: Option<String>,
     /// 种子副本的持久化位置。
     pub(crate) torrent_path: Option<TorrentLocation>,
-    /// 解析到当前 Documents 的种子绝对路径，仅用于运行和快照。
-    pub(crate) resolved_torrent_path: Option<PathBuf>,
     /// App 路径映射键，默认使用 document。
     pub(crate) sandbox_save_path: String,
     /// None 表示未分配，空路径表示已分配至下载根目录，其他值是包装目录。
@@ -145,7 +142,6 @@ impl Task {
             protocol,
             magnet_url: params.magnet_url.clone(),
             torrent_path: None,
-            resolved_torrent_path: None,
             sandbox_save_path: String::new(),
             wrapper_path: None,
             files: Vec::new(),
@@ -173,10 +169,6 @@ impl Task {
 
     /// 根据目录映射定位任务目录和归档种子。
     pub(crate) fn resolve(&mut self, config: &Config) {
-        self.resolved_torrent_path = self
-            .torrent_path
-            .as_ref()
-            .and_then(|path| path.resolve(config));
         self.directory = config
             .resolve(&self.sandbox_save_path)
             .and_then(|root| {
@@ -317,7 +309,7 @@ impl Task {
     }
 
     /// 生成独立于任务生命周期的快照。
-    pub(crate) fn snapshot(&self, deleted: bool, include_files: bool) -> TaskFfi {
+    pub(crate) fn snapshot(&self, deleted: bool, include_files: bool, config: &Config) -> TaskFfi {
         let files = if include_files {
             self.files
                 .iter()
@@ -332,7 +324,10 @@ impl Task {
             name: self.name.clone(),
             save_path: self.directory.clone(),
             magnet_url: self.magnet_url.clone(),
-            torrent_path: self.resolved_torrent_path.clone(),
+            torrent_path: self
+                .torrent_path
+                .as_ref()
+                .and_then(|path| path.resolve(config)),
             protocol: self.protocol,
             status: self.status.code(),
             total_size: self.total_size,

@@ -90,7 +90,6 @@ impl TaskStore {
                     .as_deref()
                     .map(serde_json::from_str::<TorrentLocation>)
                     .transpose()?,
-                resolved_torrent_path: None,
                 name: row.get(6)?,
                 sandbox_save_path: row.get(7)?,
                 wrapper_path: row.get::<_, Option<String>>(8)?.map(Into::into),

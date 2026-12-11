@@ -155,7 +155,7 @@ impl Manager {
 
     fn emit_task_change(&self, task: &Task, deleted: bool) {
         if let Some(sink) = &self.task_events {
-            sink(task.snapshot(deleted, false));
+            sink(task.snapshot(deleted, false, &self.config));
         }
     }
 
@@ -185,12 +185,12 @@ impl Manager {
         let mut tasks: Vec<_> = self
             .tasks
             .values()
-            .map(|task| task.snapshot(false, false))
+            .map(|task| task.snapshot(false, false, &self.config))
             .collect();
         for mut task in self.store.load(None, Some(true), None).map_err(failed)? {
             if !self.tasks.contains_key(&task_key(&task)) {
                 task.resolve(&self.config);
-                tasks.push(task.snapshot(false, false));
+                tasks.push(task.snapshot(false, false, &self.config));
             }
         }
         tasks.sort_by_key(|task| std::cmp::Reverse(task.created_at));
@@ -271,24 +271,42 @@ impl Manager {
     pub fn prepare_parse(
         &self,
         params: TaskParams,
-    ) -> TaskResult<impl FnOnce() -> TaskResult<Task> + use<>> {
+    ) -> TaskResult<impl FnOnce() -> TaskResult<(Task, Option<PathBuf>)> + use<>> {
         let protocol = self.protocol(&params)?;
         let http = (protocol == Protocol::Http).then(|| self.engine.clone());
+        let documents = self.config.documents_dir().map(Path::to_path_buf);
         Ok(move || match http {
-            None => TorrentEngine::parse_task(&params),
+            None => {
+                let mut task = TorrentEngine::parse_task(&params)?;
+                if params.torrent_path.is_none()
+                    && let Some(documents) = documents.as_deref()
+                {
+                    TorrentEngine::restore_metadata(&mut task, documents);
+                }
+                let archive = task
+                    .torrent_path
+                    .as_ref()
+                    .and_then(|location| location.resolve_in_documents(documents.as_deref()?));
+                Ok((task, archive))
+            }
             Some(engine) => {
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                     .map_err(failed)?;
-                runtime.block_on(engine.parse_task(&params)).map_err(failed)
+                runtime
+                    .block_on(engine.parse_task(&params))
+                    .map(|task| (task, None))
+                    .map_err(failed)
             }
         })
     }
 
     /// 返回任务详情，包含任务文件。
     pub fn get_task(&self, params: TaskParams) -> TaskResult<TaskFfi> {
-        Ok(self.require_task(&params)?.snapshot(false, true))
+        Ok(self
+            .require_task(&params)?
+            .snapshot(false, true, &self.config))
     }
 
     /// 暂停引擎中的任务，并保存暂停状态。
@@ -456,10 +474,16 @@ impl Manager {
     /// 添加新任务或更新同一任务的文件选择。保存成功后才注册和发布。
     pub fn add_task(&mut self, params: TaskParams) -> TaskResult<()> {
         let protocol = self.protocol(&params)?;
-        let (parsed, seed) = match protocol {
+        let (mut parsed, seed) = match protocol {
             Protocol::Torrent => TorrentEngine::parse_source(&params)?,
             Protocol::Http => (HttpEngine::draft_task(&params).map_err(failed)?, None),
         };
+        if protocol == Protocol::Torrent
+            && seed.is_none()
+            && let Some(documents) = self.config.documents_dir()
+        {
+            TorrentEngine::restore_metadata(&mut parsed, documents);
+        }
         let seed_hash = parsed.task_id.clone();
         let existing = match self.find_task(&params.app_id, protocol, &parsed.task_id)? {
             Some(task) => Some(task),
@@ -480,6 +504,9 @@ impl Manager {
                     updated.total_size = parsed.total_size;
                     updated.files = parsed.files;
                 }
+                if updated.torrent_path.is_none() && parsed.torrent_path.is_some() {
+                    updated.torrent_path = parsed.torrent_path;
+                }
                 if let Some(selection) = params.file_selection.as_deref() {
                     Self::select_files(&mut updated, selection)?;
                 }
@@ -494,6 +521,7 @@ impl Manager {
                     || updated.files != current.files
                     || updated.magnet_url != current.magnet_url
                     || updated.extents.btih != current.extents.btih
+                    || updated.torrent_path != current.torrent_path
                     || (seed.is_some()
                         && current.torrent_path.as_ref()
                             != Some(&TorrentLocation::new(&seed_hash)));
@@ -561,7 +589,6 @@ impl Manager {
                 new_seed = Some(path.clone());
             }
             task.torrent_path = Some(location);
-            task.resolved_torrent_path = Some(path);
         }
         if let Err(error) = self.store.save(task) {
             if let Some(path) = new_seed {
@@ -886,13 +913,18 @@ mod tests {
         config
             .save_path_map
             .insert("document".into(), moved_documents.clone());
-        let mut manager = Manager::new(config).unwrap();
+        let mut manager = Manager::new(config.clone()).unwrap();
         let task = &manager.tasks[&(String::from("fixture"), Protocol::Torrent, id.clone())];
         assert_eq!(task.status, Status::Queued);
         assert_eq!(task.files[1].index, 2);
         assert_eq!(task.directory, moved_documents.join("download"));
-        let resolved = task.resolved_torrent_path.as_ref().unwrap();
-        assert_eq!(*resolved, moved_documents.join(&relative));
+        let resolved = task
+            .torrent_path
+            .as_ref()
+            .unwrap()
+            .resolve(&manager.config)
+            .unwrap();
+        assert_eq!(resolved, moved_documents.join(&relative));
         assert_eq!(
             TorrentEngine::parse_task(&TaskParams {
                 torrent_path: Some(resolved.clone()),
@@ -905,10 +937,35 @@ mod tests {
         manager
             .delete_task(TaskParams {
                 delete_files: true,
-                ..identity
+                ..identity.clone()
             })
             .unwrap();
         assert!(manager.tasks.is_empty());
-        drop(manager);
+        let chosen = root.join("Custom Download");
+        config.save_path_map.insert("chosen".into(), chosen.clone());
+        config.default_save_key = "chosen".into();
+        manager.configure(config).unwrap();
+        let magnet = TaskParams {
+            magnet_url: Some(format!("magnet:?xt=urn:btih:{id}")),
+            ..identity.clone()
+        };
+        let (preview, archive) = manager.prepare_parse(magnet.clone()).unwrap()().unwrap();
+        assert_eq!(preview.files.len(), 2);
+        assert_eq!(archive, Some(moved_documents.join(&relative)));
+        manager.add_task(magnet.clone()).unwrap();
+        let added = manager.require_task(&identity).unwrap();
+        assert_eq!(added.directory, chosen);
+        assert_eq!(
+            added
+                .torrent_path
+                .as_ref()
+                .and_then(|location| location.resolve(&manager.config)),
+            Some(moved_documents.join(&relative))
+        );
+
+        fs::write(moved_documents.join(&relative), b"invalid seed").unwrap();
+        let (preview, archive) = manager.prepare_parse(magnet).unwrap()().unwrap();
+        assert!(preview.files.is_empty());
+        assert!(archive.is_none());
     }
 }

@@ -19,7 +19,7 @@ use crate::{
     http::{CancellationToken, DownloadError, Metadata},
     manager::task::{Status, TorrentLocation},
     task::{Protocol, TaskFile, cover},
-    torrent::LiveTorrent,
+    torrent::{LiveTorrent, TorrentSource},
 };
 
 /// 占用一个并发名额的一次运行，从探测或下载开始。
@@ -250,43 +250,26 @@ impl Manager {
         }
         let key = task_key(&task);
         let download = self.torrent.start_task()?;
-        if task.resolved_torrent_path.is_none() {
-            // 归档写成功但任务还没落库时，重启可以从已校验的种子恢复。
-            let location = TorrentLocation::new(&task.task_id);
-            if let Some(path) = location.resolve(&self.config).filter(|path| path.is_file()) {
-                let params = crate::task::TaskParams {
-                    app_id: task.client_id.clone(),
-                    task_id: Some(task.task_id.clone()),
-                    torrent_path: Some(path.clone()),
-                    ..Default::default()
-                };
-                match crate::torrent::TorrentEngine::parse_task(&params) {
-                    Ok(parsed) => {
-                        task.name = parsed.name;
-                        task.files = parsed.files;
-                        task.total_size = parsed.total_size;
-                        task.resolved_torrent_path = Some(path);
-                        task.torrent_path = Some(location);
-                        tracing::info!("已恢复归档的磁力元数据，任务 {}", task.task_id);
-                    }
-                    Err((_, error)) => {
-                        tracing::warn!(%error, "磁力元数据归档不可用，将重新解析，任务 {}", task.task_id)
-                    }
-                }
-            }
+        if task.torrent_path.is_none()
+            && let Some(documents) = self.config.documents_dir()
+        {
+            crate::torrent::TorrentEngine::restore_metadata(&mut task, documents);
         }
-        let archive = if task.resolved_torrent_path.is_none() {
-            let path = TorrentLocation::new(&task.task_id)
+        let source = if let Some(location) = &task.torrent_path {
+            let seed = location
                 .resolve(&self.config)
-                .ok_or_else(|| failed("无法定位磁力元数据归档目录"))?;
-            task.status = Status::Resolving;
-            Some(path)
-        } else {
+                .ok_or_else(|| failed("无法定位归档种子"))?;
             if task.wrapper_path.is_none() {
                 self.prepare_torrent_path(&mut task)?;
             }
             task.status = Status::Downloading;
-            None
+            TorrentSource::Seed(seed)
+        } else {
+            let archive = TorrentLocation::new(&task.task_id)
+                .resolve(&self.config)
+                .ok_or_else(|| failed("无法定位磁力元数据归档目录"))?;
+            task.status = Status::Resolving;
+            TorrentSource::Magnet { archive }
         };
         task.message.clear();
         task.rate = 0.0;
@@ -300,9 +283,8 @@ impl Manager {
         let token = cancel.clone();
         let job = runtime.spawn(
             async move {
-                if let Err((_, error)) = download
-                    .run(&mut task, token, progress, live, archive)
-                    .await
+                if let Err((_, error)) =
+                    download.run(&mut task, token, progress, live, source).await
                 {
                     tracing::warn!(%error, "BT 下载失败，任务 {}", task.task_id);
                     task.status = Status::Error;
@@ -488,7 +470,7 @@ impl Manager {
             task.modified_at = now().max(task.modified_at.saturating_add(1));
             task.sample_history(rate);
             if let Some(sink) = &self.task_events {
-                sink(task.snapshot(false, false));
+                sink(task.snapshot(false, false, &self.config));
             }
         }
     }

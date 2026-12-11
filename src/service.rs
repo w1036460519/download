@@ -283,7 +283,11 @@ impl Service {
         params: TaskParams,
     ) -> TaskResult<impl FnOnce() -> ApiResponse<ParsedTaskFfi> + use<>> {
         let parse = self.lock_manager().prepare_parse(params)?;
-        Ok(move || parse().map(ParsedTaskFfi::from).into())
+        Ok(move || {
+            parse()
+                .map(|(task, archive)| ParsedTaskFfi::new(task, archive))
+                .into()
+        })
     }
 }
 

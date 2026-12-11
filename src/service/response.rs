@@ -14,10 +14,11 @@ pub(crate) struct ParsedTaskFfi {
     total_size: Option<u64>,
     supports_range: bool,
     files: Vec<TaskFileFfi>,
+    torrent_path: Option<std::path::PathBuf>,
 }
 
-impl From<Task> for ParsedTaskFfi {
-    fn from(parsed: Task) -> Self {
+impl ParsedTaskFfi {
+    pub(crate) fn new(parsed: Task, torrent_path: Option<std::path::PathBuf>) -> Self {
         let files = parsed
             .files
             .iter()
@@ -29,6 +30,7 @@ impl From<Task> for ParsedTaskFfi {
             total_size: parsed.total_size,
             supports_range: parsed.supports_range,
             files,
+            torrent_path,
         }
     }
 }
