@@ -3,7 +3,7 @@ use crate::task::Protocol;
 use std::{
     collections::HashMap,
     fs,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     sync::atomic::{AtomicBool, Ordering},
     time::Instant,
@@ -59,10 +59,13 @@ fn http_scheduler_starts_pauses_and_resumes_without_overwriting_files() {
     let flag = Arc::clone(&stop);
     let data = vec![73; 256 * 1024];
     let served = data.clone();
+    let requests = Arc::new(AtomicU64::new(0));
+    let count = requests.clone();
     let server = thread::spawn(move || {
         while !flag.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((socket, _)) => {
+                    count.fetch_add(1, Ordering::Relaxed);
                     let _ = response(socket, &served);
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -123,6 +126,7 @@ fn http_scheduler_starts_pauses_and_resumes_without_overwriting_files() {
     config.network_type = 0;
     service.configure(config.clone()).unwrap();
     wait_status(&service, &params, Status::Downloading);
+    assert_eq!(requests.load(Ordering::Relaxed), 1);
     service.pause_task(params.clone()).unwrap();
     wait_status(&service, &params, Status::Paused);
 
@@ -133,6 +137,7 @@ fn http_scheduler_starts_pauses_and_resumes_without_overwriting_files() {
     service.resume_task(params.clone()).unwrap();
     let completed = wait_status(&service, &params, Status::Completed);
     assert_eq!(completed.downloaded, data.len() as u64);
+    assert_eq!(requests.load(Ordering::Relaxed), 2);
     service.add_task(torrent.clone()).unwrap();
     wait_status(&service, &torrent, Status::Resolving);
     service.pause_task(torrent.clone()).unwrap();
@@ -210,14 +215,14 @@ fn check_torrent_storage(collision: bool) {
     seed.extend(format!("e8:url-list{}:{url}e", url.len()).bytes());
     let path = temp.path().join("source.torrent");
     fs::write(&path, seed).unwrap();
-    let config = Config {
+    let mut config = Config {
         client_id: "test".into(),
         save_path_map: HashMap::from([("document".into(), temp.path().to_owned())]),
         default_save_key: "document".into(),
         max_concurrent_downloads: 1,
         dl_rate_limit: 0,
         max_retries: 0,
-        network_type: 1,
+        network_type: 2,
         allow_mobile_data: false,
     };
     let service = Service::start(config.clone(), |_| CString::default()).unwrap();
@@ -233,19 +238,32 @@ fn check_torrent_storage(collision: bool) {
             .task_id,
     );
     service.add_task(params.clone()).unwrap();
+    let queued = wait_status(&service, &params, Status::Queued);
+    let expected = if collision {
+        let wrapper = directory.join("payload (1)");
+        assert!(!wrapper.exists());
+        wrapper.join("payload.bin")
+    } else {
+        existing.clone()
+    };
+    assert_eq!(queued.files[0].full_path.as_ref(), Some(&expected));
+    config.network_type = 1;
+    service.configure(config.clone()).unwrap();
     let task = wait_status(&service, &params, Status::Completed);
     assert_eq!(task.downloaded, 5);
     assert_eq!(task.files[0].downloaded, Some(5));
     let path = task.files[0].full_path.as_ref().unwrap();
-    let expected = if collision {
-        directory.join("payload (1)/payload.bin")
-    } else {
-        existing.clone()
-    };
     assert_eq!(path, &expected);
     assert_eq!(fs::read(path).unwrap(), b"hello");
     if collision {
         assert_eq!(fs::read(&existing).unwrap(), b"existing");
+        assert!(!fs::read_dir(path.parent().unwrap()).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".download-owner-")
+        }));
     }
     drop(service);
     let service = Service::start(config, |_| CString::default()).unwrap();
@@ -259,4 +277,161 @@ fn check_torrent_storage(collision: bool) {
         assert_eq!(fs::read(&existing).unwrap(), b"existing");
     }
     server.join().unwrap();
+}
+
+#[test]
+fn magnet_downloads_after_metadata_even_if_archive_fails() {
+    let temp = tempfile::tempdir().unwrap();
+    let directory = temp.path().join("download");
+    fs::create_dir(&directory).unwrap();
+    fs::write(directory.join("payload.bin"), b"existing").unwrap();
+
+    let mut info = b"d6:lengthi5e4:name11:payload.bin12:piece lengthi16384e6:pieces20:".to_vec();
+    info.extend_from_slice(&[
+        0xaa, 0xf4, 0xc6, 0x1d, 0xdc, 0xc5, 0xe8, 0xa2, 0xda, 0xbe, 0xde, 0x0f, 0x3b, 0x48, 0x2c,
+        0xd9, 0xae, 0xa9, 0x43, 0x4d,
+    ]);
+    info.extend_from_slice(b"7:privatei1ee");
+    let seed = [b"d4:info".as_slice(), &info, b"e"].concat();
+    let id = crate::torrent::TorrentEngine::parse_bytes(&TaskParams::default(), &seed, false)
+        .unwrap()
+        .task_id;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let peer = listener.local_addr().unwrap();
+    // 让归档写入失败，确保下载不依赖重新读取种子文件。
+    fs::write(temp.path().join("torrent"), b"not a directory").unwrap();
+    let web = TcpListener::bind("127.0.0.1:0").unwrap();
+    web.set_nonblocking(true).unwrap();
+    let web_seed = web.local_addr().unwrap();
+    let web_server = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            if let Ok((mut stream, _)) = web.accept() {
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(1)))
+                    .unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                if !matches!(reader.read_line(&mut line), Ok(count) if count > 0) {
+                    continue;
+                }
+                loop {
+                    line.clear();
+                    if !matches!(reader.read_line(&mut line), Ok(count) if count > 0)
+                        || line.trim().is_empty()
+                    {
+                        break;
+                    }
+                }
+                stream.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-4/5\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello").unwrap();
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("未收到 Web Seed 正文请求");
+    });
+    let server = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "磁力未连接到本地 Peer");
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("{error}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(6)))
+            .unwrap();
+        let mut handshake = [0; 68];
+        stream.read_exact(&mut handshake).unwrap();
+        assert_eq!(&handshake[..20], b"\x13BitTorrent protocol");
+        handshake[20..28].fill(0);
+        handshake[25] = 0x10;
+        handshake[48..].copy_from_slice(b"-TEST00-000000000001");
+        stream.write_all(&handshake).unwrap();
+
+        let metadata_extension =
+            format!("d1:md11:ut_metadatai1ee13:metadata_sizei{}ee", info.len());
+        send_peer_message(
+            &mut stream,
+            &[&[20, 0][..], metadata_extension.as_bytes()].concat(),
+        );
+        let mut remote_extension = 0;
+        loop {
+            let mut length = [0; 4];
+            stream.read_exact(&mut length).unwrap();
+            let length = u32::from_be_bytes(length) as usize;
+            assert!(length <= 64 * 1024);
+            let mut message = vec![0; length];
+            stream.read_exact(&mut message).unwrap();
+            if message.starts_with(&[20, 0]) {
+                let key = b"11:ut_metadatai";
+                if let Some(index) = message.windows(key.len()).position(|window| window == key) {
+                    let id: Vec<_> = message[index + key.len()..]
+                        .iter()
+                        .copied()
+                        .take_while(u8::is_ascii_digit)
+                        .collect();
+                    remote_extension = std::str::from_utf8(&id).unwrap().parse::<u8>().unwrap();
+                }
+            } else if message.starts_with(&[20, 1]) {
+                assert_ne!(remote_extension, 0);
+                let header = format!("d8:msg_typei1e5:piecei0e10:total_sizei{}ee", info.len());
+                send_peer_message(
+                    &mut stream,
+                    &[&[20, remote_extension][..], header.as_bytes(), &info].concat(),
+                );
+                return;
+            } else if message.first() == Some(&6) {
+                panic!("取得元数据前请求了正文");
+            }
+        }
+    });
+
+    let config = Config {
+        client_id: "test".into(),
+        save_path_map: HashMap::from([("document".into(), temp.path().to_owned())]),
+        default_save_key: "document".into(),
+        max_concurrent_downloads: 1,
+        dl_rate_limit: 0,
+        max_retries: 0,
+        network_type: 1,
+        allow_mobile_data: false,
+    };
+    let service = Service::start(config, |_| CString::default()).unwrap();
+    let params = TaskParams {
+        app_id: "test".into(),
+        protocol: Some(Protocol::Torrent),
+        task_id: Some(id.clone()),
+        magnet_url: Some(format!(
+            "magnet:?xt=urn:btih:{id}&x.pe={peer}&ws=http://{web_seed}/payload.bin"
+        )),
+        ..TaskParams::default()
+    };
+    service.add_task(params.clone()).unwrap();
+    let completed = wait_status(&service, &params, Status::Completed);
+    let path = directory.join("payload (1)/payload.bin");
+    assert_eq!(completed.files[0].full_path.as_ref(), Some(&path));
+    assert_eq!(fs::read(&path).unwrap(), b"hello");
+    assert_eq!(
+        fs::read(directory.join("payload.bin")).unwrap(),
+        b"existing"
+    );
+    assert!(completed.torrent_path.is_none());
+    web_server.join().unwrap();
+    server.join().unwrap();
+}
+
+fn send_peer_message(stream: &mut TcpStream, message: &[u8]) {
+    stream
+        .write_all(&(message.len() as u32).to_be_bytes())
+        .unwrap();
+    stream.write_all(message).unwrap();
 }

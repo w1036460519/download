@@ -81,7 +81,7 @@ async fn sequential_and_ranged_pause_resume() {
     fs::create_dir(&path).unwrap();
     let sequential = path.join("sequential");
     let ranged = path.join("ranged");
-    let engine = HttpEngine::new(1, 4).unwrap();
+    let engine = HttpEngine::new(4).unwrap();
     let plain = format!("http://{address}/plain").parse().unwrap();
     assert!(matches!(
         engine
@@ -167,7 +167,7 @@ async fn sequential_and_ranged_pause_resume() {
 async fn download_from_url() {
     let url = "https://plugins.jetbrains.com/plugin/download?rel=true&updateId=1232230";
     let dir = std::path::Path::new("/Users/wanglianjiang/Downloads/download");
-    let engine = HttpEngine::new(1, 10).expect("初始化 HTTP 引擎");
+    let engine = HttpEngine::new(10).expect("初始化 HTTP 引擎");
     let url = url.parse::<reqwest::Url>().expect("下载地址格式错误");
     let cancel = CancellationToken::new();
     let metadata = engine.probe(url.clone(), &cancel).await.expect("探测失败");
@@ -191,4 +191,114 @@ async fn download_from_url() {
     assert!(bytes > 0, "文件内容为空");
     assert_eq!(fs::metadata(&path).expect("读取下载文件大小").len(), bytes);
     println!("下载完成 {}（{bytes} 字节）", path.display());
+}
+
+/// 服务端探测支持 Range，实际分片请求却返回 200。回退时暂停不能复用旧区间。
+#[tokio::test]
+async fn pause_during_fallback_discards_old_ranges() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fallback");
+    fs::write(&path, b"a").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url: reqwest::Url = format!("http://{}/range", listener.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let checkpoint = serde_json::from_value(serde_json::json!({
+        "path": path, "url": url.as_str(), "etag": b"\"fixture\"",
+        "size": 3, "ranges": [{"start": 0, "end": 1}]
+    }))
+    .unwrap();
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    let server = thread::spawn(move || {
+        let (probe, _) = listener.accept().unwrap();
+        respond(probe, b"abc", &Mutex::default()).unwrap();
+        for expected in [Some("range: bytes=1-2"), None] {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let headers: Vec<_> = BufReader::new(&socket)
+                .lines()
+                .map_while(Result::ok)
+                .take_while(|line| !line.is_empty())
+                .map(|line| line.to_lowercase())
+                .collect();
+            assert_eq!(
+                headers
+                    .iter()
+                    .find(|line| line.starts_with("range:"))
+                    .map(String::as_str),
+                expected
+            );
+            if expected.is_some() {
+                socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc",
+                    )
+                    .unwrap();
+            } else {
+                stop.cancel();
+            }
+        }
+    });
+    let engine = HttpEngine::new(1).unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        engine.download(
+            Download {
+                url,
+                path,
+                checkpoint: Some(checkpoint),
+            },
+            cancel,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    server.join().unwrap();
+    assert!(matches!(result, Outcome::Paused { checkpoint: None }));
+}
+
+#[tokio::test]
+async fn pause_after_last_write_keeps_completed_file() {
+    for route in ["plain", "range"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(route);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/{route}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let server = thread::spawn(move || {
+            for _ in 0..if route == "range" { 2 } else { 1 } {
+                let (socket, _) = listener.accept().unwrap();
+                respond(socket, b"abc", &Mutex::default()).unwrap();
+            }
+        });
+        let engine = HttpEngine::new(1).unwrap();
+        engine.set_rate(1);
+        let cancel = CancellationToken::new();
+        let stop = cancel.clone();
+        let job = Download {
+            url,
+            path: path.clone(),
+            checkpoint: None,
+        };
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(engine.download(job, cancel), async {
+                while !fs::metadata(&path).is_ok_and(|file| file.len() == 3) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                stop.cancel();
+            })
+            .0
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        server.join().unwrap();
+        assert!(matches!(result, Outcome::Completed { bytes: 3 }));
+        assert_eq!(fs::read(path).unwrap(), b"abc");
+    }
 }

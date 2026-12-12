@@ -13,11 +13,8 @@ use std::{
 
 use crate::{
     http::CancellationToken,
-    manager::{
-        TaskResult, failed, input,
-        task::{Status, Task},
-    },
-    task::{EngineControl, Protocol, TaskFile, TaskParams, cover},
+    manager::{TaskResult, failed, input, task::Task},
+    task::{Protocol, TaskFile, TaskParams},
 };
 
 #[repr(C)]
@@ -50,6 +47,26 @@ unsafe extern "C" {
     ) -> i32;
     fn dw_bt_metadata_bytes(metadata: *const c_void, size: *mut usize) -> *const u8;
     fn dw_bt_file_progress(torrent: *mut c_void, bytes: *mut u64, count: usize) -> i32;
+    fn dw_bt_move(
+        session: *mut c_void,
+        torrent: *mut c_void,
+        path: *const c_char,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn dw_bt_move_result(
+        session: *mut c_void,
+        torrent: *mut c_void,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn dw_bt_enable_download(
+        torrent: *mut c_void,
+        selected: *const u32,
+        count: usize,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
     fn dw_bt_tracker_error(
         session: *mut c_void,
         torrent: *mut c_void,
@@ -85,6 +102,48 @@ impl Drop for Metadata {
 #[derive(Default)]
 pub(crate) struct LiveTorrent {
     pub(crate) file_progress: Option<Vec<u64>>,
+    pub(crate) path_request: Option<TorrentPathRequest>,
+    pub(crate) started: bool,
+}
+
+/// 引擎只接收本次运行所需的路径和文件索引，任务记录由 Manager 维护。
+pub(crate) struct TorrentPlan {
+    pub task_id: String,
+    magnet_url: Option<String>,
+    directory: PathBuf,
+    wrapped: bool,
+    pub selected: Vec<u32>,
+    last_index: Option<u32>,
+    empty: bool,
+}
+
+impl From<&Task> for TorrentPlan {
+    fn from(task: &Task) -> Self {
+        Self {
+            task_id: task.task_id.clone(),
+            magnet_url: task.magnet_url.clone(),
+            directory: task.directory.clone(),
+            wrapped: task
+                .wrapper_path
+                .as_ref()
+                .is_some_and(|path| !path.as_os_str().is_empty()),
+            selected: task
+                .files
+                .iter()
+                .filter(|file| file.selected)
+                .map(|file| file.index)
+                .collect(),
+            last_index: task.files.iter().map(|file| file.index).max(),
+            empty: task.total_size == Some(0),
+        }
+    }
+}
+
+pub(crate) struct TorrentPathRequest {
+    pub name: String,
+    pub files: Vec<TaskFile>,
+    pub archived: bool,
+    pub reply: tokio::sync::oneshot::Sender<TaskResult<TorrentPlan>>,
 }
 
 #[derive(Default)]
@@ -159,14 +218,14 @@ pub(crate) enum TorrentSource {
 impl TorrentDownload {
     pub(crate) async fn run(
         self,
-        task: &mut Task,
+        task: &mut TorrentPlan,
         cancel: CancellationToken,
         written: Arc<AtomicU64>,
         live: Arc<Mutex<LiveTorrent>>,
         source: TorrentSource,
-    ) -> TaskResult<()> {
+    ) -> TaskResult<bool> {
         if cancel.is_cancelled() {
-            return Ok(());
+            return Ok(false);
         }
         let (source, archive) = match &source {
             TorrentSource::Seed(path) => (path.to_str(), None),
@@ -190,17 +249,17 @@ impl TorrentDownload {
         let root = scratch
             .as_ref()
             .map_or(task.directory.as_path(), |dir| dir.path());
+        // 下载路径已记录在数据库，直到真正启动作业才建立目录。
+        fs::create_dir_all(root).map_err(failed)?;
+        if !magnet && task.wrapped && !fs::symlink_metadata(root).map_err(failed)?.is_dir() {
+            return Err(failed("BT 包装目录已被替换"));
+        }
         let directory = CString::new(
             root.to_str()
                 .ok_or_else(|| input("BT 下载目录无法转为 UTF-8"))?,
         )
         .map_err(failed)?;
-        let selected: Vec<_> = task
-            .files
-            .iter()
-            .filter(|file| file.selected)
-            .map(|file| file.index)
-            .collect();
+        let selected = task.selected.clone();
         tracing::info!(
             source = if magnet { "magnet" } else { "torrent" },
             selected_files = selected.len(),
@@ -239,12 +298,12 @@ impl TorrentDownload {
             .map_err(failed)?;
         match cleanup {
             0 => tracing::info!(
-                done = task.total_done,
+                done = written.load(Ordering::Relaxed),
                 "BT 作业已从会话移除，任务 {}",
                 task.task_id
             ),
             1 => tracing::warn!(
-                done = task.total_done,
+                done = written.load(Ordering::Relaxed),
                 "未收到 BT 暂停确认，已请求移除作业，任务 {}",
                 task.task_id
             ),
@@ -257,20 +316,22 @@ impl TorrentDownload {
     }
 
     async fn poll(
-        task: &mut Task,
+        task: &mut TorrentPlan,
         cancel: &CancellationToken,
         written: &AtomicU64,
         live: &Mutex<LiveTorrent>,
         active: &mut ActiveTorrent,
-        archive: Option<&std::path::Path>,
-    ) -> TaskResult<()> {
+        mut archive: Option<&std::path::Path>,
+    ) -> TaskResult<bool> {
         let mut last_stage = None;
         let mut last_tracker_error = None;
         let mut last_report = Instant::now();
         let mut last_sample = None;
+        let mut previous_progress = Vec::new();
         loop {
             let mut status = NativeStatus::default();
             let state;
+            let mut metadata_ready = None;
             {
                 let mut files = std::ptr::null_mut();
                 let mut error = [0; 512];
@@ -292,43 +353,41 @@ impl TorrentDownload {
                 }
                 if let Some(files) = NonNull::new(files) {
                     let files = Metadata(files);
-                    let archive = archive.ok_or_else(|| failed("磁力元数据归档路径缺失"))?;
-                    let mut length = 0;
-                    let bytes = unsafe { dw_bt_metadata_bytes(files.0.as_ptr(), &mut length) };
-                    if length == 0 {
-                        return Err(failed("未取得可归档的磁力元数据"));
+                    let archive = archive.expect("磁力探测拥有归档路径");
+                    let name = read_string(unsafe { dw_torrent_name(files.0.as_ptr()) });
+                    let archived = archive_metadata(&files, archive);
+                    metadata_ready = Some((name, read_files(&files), archived.is_ok()));
+                    match archived {
+                        Ok(()) => {
+                            tracing::info!("磁力元数据已归档，任务 {}", task.task_id);
+                        }
+                        Err((_, error)) => {
+                            tracing::warn!(%error, "磁力元数据归档失败，本次下载继续，任务 {}", task.task_id);
+                        }
                     }
-                    let bytes = unsafe { std::slice::from_raw_parts(bytes, length) };
-                    let directory = archive.parent().ok_or_else(|| failed("种子归档目录无效"))?;
-                    fs::create_dir_all(directory).map_err(failed)?;
-                    let mut temporary =
-                        tempfile::NamedTempFile::new_in(directory).map_err(failed)?;
-                    std::io::Write::write_all(&mut temporary, bytes).map_err(failed)?;
-                    temporary.as_file().sync_all().map_err(failed)?;
-                    temporary.persist(archive).map_err(failed)?;
-                    task.name = read_string(unsafe { dw_torrent_name(files.0.as_ptr()) });
-                    task.files = read_files(&files);
-                    task.total_size = Some(task.files.iter().filter_map(|file| file.size).sum());
-                    task.torrent_path =
-                        Some(crate::manager::task::TorrentLocation::new(&task.task_id));
-                    task.status = Status::Queued;
-                    tracing::info!(
-                        files = task.files.len(),
-                        "磁力元数据已归档，等待分配下载路径，任务 {}",
-                        task.task_id
-                    );
-                    return Ok(());
                 }
             }
-            if state > 0 && archive.is_none() {
-                task.status = Status::Downloading;
-                task.total_size = Some(
-                    task.files
-                        .iter()
-                        .filter(|file| file.selected)
-                        .filter_map(|file| file.size)
-                        .sum(),
-                );
+            if let Some((name, files, archived)) = metadata_ready {
+                let (reply, confirmed) = tokio::sync::oneshot::channel();
+                live.lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .path_request = Some(TorrentPathRequest {
+                    name,
+                    files,
+                    archived,
+                    reply,
+                });
+                let planned = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Ok(false),
+                    result = confirmed => result.map_err(failed)??,
+                };
+                *task = planned;
+                if !Self::activate_download(task, cancel, live, active).await? {
+                    return Ok(false);
+                }
+                archive = None;
+                continue;
             }
             let mut tracker_code = [0; 96];
             let failures = unsafe {
@@ -347,7 +406,7 @@ impl TorrentDownload {
                 }
                 last_tracker_error = Some(code);
             }
-            task.total_done = status.done;
+
             written.store(status.done, Ordering::Relaxed);
             if last_stage != Some(status.stage) || last_report.elapsed() >= Duration::from_secs(60)
             {
@@ -369,36 +428,122 @@ impl TorrentDownload {
                     .is_none_or(|sample: Instant| sample.elapsed() >= Duration::from_secs(1))
             {
                 last_sample = Some(Instant::now());
-                if let Some(last) = task.files.iter().map(|file| file.index).max() {
+                if let Some(last) = task.last_index {
                     let mut bytes = vec![0; last as usize + 1];
                     let sampled = unsafe {
                         dw_bt_file_progress(active.as_ptr(), bytes.as_mut_ptr(), bytes.len())
                     };
-                    if sampled == 0 && bytes != task.bt_file_progress {
-                        task.bt_file_progress = bytes.clone();
+                    if sampled == 0 && bytes != previous_progress {
+                        previous_progress = bytes.clone();
                         live.lock()
                             .unwrap_or_else(|error| error.into_inner())
                             .file_progress = Some(bytes);
                     }
                 }
             }
-            if state == 2 && archive.is_none() {
-                for file in task.files.iter_mut().filter(|file| file.selected) {
-                    file.segments = file.size.map(|size| cover(size, vec![0..size]));
-                }
-                task.bt_file_progress.clear();
-                task.status = Status::Completed;
-                return Ok(());
+            if state == 2 && archive.is_none() && (status.wanted != 0 || task.empty) {
+                return Ok(true);
             }
             tokio::select! {
                 _ = cancel.cancelled() => {
                     tracing::info!("收到 BT 停止信号，任务 {}", task.task_id);
-                    return Ok(());
+                    return Ok(false);
                 },
                 _ = tokio::time::sleep(Duration::from_millis(250)) => {}
             }
         }
     }
+
+    /// 在收到成功的存储通知前，保持当前句柄只能获取元数据。
+    async fn activate_download(
+        task: &TorrentPlan,
+        cancel: &CancellationToken,
+        live: &Mutex<LiveTorrent>,
+        active: &mut ActiveTorrent,
+    ) -> TaskResult<bool> {
+        if cancel.is_cancelled() {
+            return Ok(false);
+        }
+        let path = CString::new(
+            task.directory
+                .to_str()
+                .ok_or_else(|| input("BT 下载目录无法转为 UTF-8"))?,
+        )
+        .map_err(failed)?;
+        let mut error = [0; 512];
+        if unsafe {
+            dw_bt_move(
+                active.session.0.as_ptr(),
+                active.as_ptr(),
+                path.as_ptr(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        } < 0
+        {
+            return Err(native_failure(&error));
+        }
+        tracing::info!(path = %task.directory.display(), "正在切换 BT 下载路径，任务 {}", task.task_id);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if cancel.is_cancelled() {
+                return Ok(false);
+            }
+            match unsafe {
+                dw_bt_move_result(
+                    active.session.0.as_ptr(),
+                    active.as_ptr(),
+                    error.as_mut_ptr(),
+                    error.len(),
+                )
+            } {
+                -1 => return Err(native_failure(&error)),
+                1 => break,
+                _ if Instant::now() >= deadline => return Err(failed("等待 BT 下载路径切换超时")),
+                _ => {}
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => return Ok(false),
+                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+        }
+        let mut activation = live.lock().unwrap_or_else(|error| error.into_inner());
+        if cancel.is_cancelled() {
+            return Ok(false);
+        }
+        let selected = &task.selected;
+        if unsafe {
+            dw_bt_enable_download(
+                active.as_ptr(),
+                selected.as_ptr(),
+                selected.len(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        } < 0
+        {
+            return Err(native_failure(&error));
+        }
+        activation.started = true;
+        tracing::info!("BT 下载路径切换成功，已放行正文，任务 {}", task.task_id);
+        Ok(true)
+    }
+}
+
+fn archive_metadata(metadata: &Metadata, archive: &std::path::Path) -> TaskResult<()> {
+    let mut length = 0;
+    let bytes = unsafe { dw_bt_metadata_bytes(metadata.0.as_ptr(), &mut length) };
+    if length == 0 {
+        return Err(failed("未取得可归档的磁力元数据"));
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(bytes, length) };
+    let directory = archive.parent().ok_or_else(|| failed("种子归档目录无效"))?;
+    fs::create_dir_all(directory).map_err(failed)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(directory).map_err(failed)?;
+    std::io::Write::write_all(&mut temporary, bytes).map_err(failed)?;
+    temporary.as_file().sync_all().map_err(failed)?;
+    temporary.persist(archive).map_err(failed)?;
+    Ok(())
 }
 
 fn native_failure(error: &[c_char]) -> (u8, String) {
@@ -469,7 +614,7 @@ impl TorrentEngine {
         match (&params.torrent_path, &params.magnet_url) {
             (Some(path), None) if path.is_absolute() => {
                 let bytes =
-                    fs::read(path).map_err(|error| (5, format!("读取种子文件失败：{error}")))?;
+                    fs::read(path).map_err(|error| (5, format!("读取torrent文件失败：{error}")))?;
                 Ok((Self::parse_bytes(params, &bytes, false)?, Some(bytes)))
             }
             (Some(_), None) => Err(input("种子源路径必须为绝对路径")),
@@ -480,9 +625,15 @@ impl TorrentEngine {
 
     /// 通过磁力的 infohash 查找归档，校验内容后复用元数据，保留原任务标识。
     pub(crate) fn restore_metadata(task: &mut Task, documents: &std::path::Path) {
-        let hashes = [Some(task.task_id.clone()), task.extents.btih.clone()];
-        for hash in hashes.into_iter().flatten() {
-            let location = crate::manager::task::TorrentLocation::new(&hash);
+        use crate::manager::task::TorrentLocation;
+
+        let primary = TorrentLocation::new(&task.task_id);
+        let alternate = task.extents.btih.as_deref().map(TorrentLocation::new);
+        let previous = task
+            .torrent_path
+            .take()
+            .filter(|location| *location != primary && Some(location) != alternate.as_ref());
+        for location in [previous, Some(primary), alternate].into_iter().flatten() {
             let Some(path) = location.resolve_in_documents(documents) else {
                 continue;
             };
@@ -516,6 +667,14 @@ impl TorrentEngine {
                 Ok(_) => tracing::warn!("归档种子无文件，任务 {}", task.task_id),
                 Err((_, error)) => {
                     tracing::warn!(%error, "归档种子不可用，将通过磁力解析，任务 {}", task.task_id);
+                }
+            }
+            match remove_file_if_present(&path) {
+                Ok(()) => {
+                    tracing::info!(path = %path.display(), "已清理无效归档，任务 {}", task.task_id)
+                }
+                Err((_, error)) => {
+                    tracing::warn!(%error, path = %path.display(), "清理无效归档失败，任务 {}", task.task_id)
                 }
             }
         }
@@ -557,10 +716,8 @@ impl TorrentEngine {
     }
 
     /// 停止正文作业后，只清理任务的文件及空目录。
-    pub fn control(task: &Task, action: EngineControl) -> TaskResult<()> {
-        if !matches!(action, EngineControl::Delete { delete_files: true })
-            || task.wrapper_path.is_none()
-        {
+    pub fn delete_files(task: &Task) -> TaskResult<()> {
+        if task.wrapper_path.is_none() {
             return Ok(());
         }
         if task.directory.as_os_str().is_empty() {
@@ -601,10 +758,6 @@ impl TorrentEngine {
             .as_ref()
             .is_some_and(|path| !path.as_os_str().is_empty())
         {
-            let marker = task.directory.join(owner_marker(task));
-            if fs::read(&marker).as_deref().ok() == Some(directory_owner(task).as_bytes()) {
-                remove_file_if_present(&marker)?;
-            }
             let _ = fs::remove_dir(&task.directory);
         }
         Ok(())
@@ -617,20 +770,4 @@ fn remove_file_if_present(path: &std::path::Path) -> TaskResult<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(failed(error)),
     }
-}
-
-pub(crate) fn owner_marker(task: &Task) -> String {
-    let mut marker = format!(".download-owner-{}", task.task_id);
-    while task
-        .files
-        .iter()
-        .any(|file| file.relative_path.starts_with(&marker))
-    {
-        marker.push('_');
-    }
-    marker
-}
-
-pub(crate) fn directory_owner(task: &Task) -> String {
-    format!("{}:{}", task.client_id, task.task_id)
 }

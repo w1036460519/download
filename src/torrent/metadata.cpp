@@ -10,6 +10,7 @@
 #include <exception>
 #include <limits>
 #include <string>
+#include <stdexcept>
 #include <vector>
 
 #include <libtorrent/load_torrent.hpp>
@@ -40,7 +41,7 @@ struct Metadata {
 
 lt::settings_pack session_settings() {
     lt::settings_pack settings;
-    settings.set_int(lt::settings_pack::alert_mask, static_cast<std::uint32_t>(lt::alert_category::status | lt::alert_category::tracker));
+    settings.set_int(lt::settings_pack::alert_mask, static_cast<std::uint32_t>(lt::alert_category::status | lt::alert_category::tracker | lt::alert_category::storage));
     return settings;
 }
 
@@ -53,6 +54,11 @@ struct DownloadSession {
         int consecutive;
     };
     std::map<lt::torrent_handle, TrackerFailure> tracker_failures;
+    struct StorageMove {
+        int state = 0;
+        std::string error;
+    };
+    std::map<lt::torrent_handle, StorageMove> moves;
 
     bool collect_alerts(const lt::torrent_handle* stopping = nullptr) {
         bool paused = false;
@@ -66,6 +72,16 @@ struct DownloadSession {
                     std::string(error.category().name()) + "/" + std::to_string(error.value()),
                     event->times_in_row,
                 };
+            }
+            if (const auto* event = lt::alert_cast<lt::storage_moved_alert>(alert)) {
+                if (const auto found = moves.find(event->handle); found != moves.end())
+                    found->second.state = 1;
+            }
+            if (const auto* event = lt::alert_cast<lt::storage_moved_failed_alert>(alert)) {
+                if (const auto found = moves.find(event->handle); found != moves.end()) {
+                    found->second.error = event->error.message();
+                    found->second.state = -1;
+                }
             }
             if (const auto* event = lt::alert_cast<lt::torrent_paused_alert>(alert);
                 stopping && event && event->handle == *stopping)
@@ -223,7 +239,7 @@ void* dw_bt_add(void* session, const char* source, bool magnet, const char* magn
         params.flags &= ~(lt::torrent_flags::auto_managed | lt::torrent_flags::paused);
         params.flags |= lt::torrent_flags::duplicate_is_error;
         if (magnet)
-            params.flags |= lt::torrent_flags::upload_mode | lt::torrent_flags::default_dont_download;
+            params.flags |= lt::torrent_flags::upload_mode;
         if (params.ti && count != 0) {
 #if LIBTORRENT_VERSION_NUM >= 20100
             const auto& files = params.ti->layout();
@@ -289,15 +305,19 @@ int dw_bt_poll(void* torrent, TorrentStatusView* result, void** metadata,
             if (const auto info = handle.torrent_file()) {
                 auto files = std::make_unique<Metadata>();
                 collect_files(*files, *info);
-                lt::add_torrent_params params;
-                params.ti = std::make_shared<lt::torrent_info>(*info);
-                for (const auto& tracker : handle.trackers()) {
-                    params.trackers.push_back(tracker.url);
-                    params.tracker_tiers.push_back(tracker.tier);
+                try {
+                    lt::add_torrent_params params;
+                    params.ti = std::make_shared<lt::torrent_info>(*info);
+                    for (const auto& tracker : handle.trackers()) {
+                        params.trackers.push_back(tracker.url);
+                        params.tracker_tiers.push_back(tracker.tier);
+                    }
+                    const auto seeds = handle.url_seeds();
+                    params.url_seeds.assign(seeds.begin(), seeds.end());
+                    files->torrent = lt::write_torrent_file_buf(params, lt::write_flags::allow_missing_piece_layer);
+                } catch (...) {
+                    // 归档失败不影响当前句柄继续下载。
                 }
-                const auto seeds = handle.url_seeds();
-                params.url_seeds.assign(seeds.begin(), seeds.end());
-                files->torrent = lt::write_torrent_file_buf(params, lt::write_flags::allow_missing_piece_layer);
                 *metadata = files.release();
             }
         }
@@ -345,6 +365,71 @@ int dw_bt_tracker_error(void* session, void* torrent, char* code, std::size_t ca
     }
 }
 
+int dw_bt_move(void* session, void* torrent, const char* path,
+               char* error, std::size_t capacity) noexcept {
+    try {
+        auto& owner = *static_cast<DownloadSession*>(session);
+        const auto& handle = *static_cast<lt::torrent_handle*>(torrent);
+        const std::lock_guard<std::mutex> guard(owner.alerts_mutex);
+        owner.moves.emplace(handle, DownloadSession::StorageMove{});
+        handle.move_storage(path, lt::move_flags_t::fail_if_exist);
+        return 0;
+    } catch (const std::exception& exception) {
+        copy_error(error, capacity, exception.what());
+    } catch (...) {
+        copy_error(error, capacity, "无法请求切换 BT 下载路径");
+    }
+    return -1;
+}
+
+int dw_bt_move_result(void* session, void* torrent, char* error, std::size_t capacity) noexcept {
+    try {
+        auto& owner = *static_cast<DownloadSession*>(session);
+        const auto& handle = *static_cast<lt::torrent_handle*>(torrent);
+        const std::unique_lock<std::mutex> lock(owner.alerts_mutex, std::try_to_lock);
+        if (!lock.owns_lock()) return 0;
+        owner.collect_alerts();
+        const auto found = owner.moves.find(handle);
+        if (found == owner.moves.end()) throw std::runtime_error("缺少 BT 存储切换记录");
+        const auto state = found->second.state;
+        if (state < 0) copy_error(error, capacity, found->second.error.c_str());
+        if (state != 0) owner.moves.erase(found);
+        return state;
+    } catch (const std::exception& exception) {
+        copy_error(error, capacity, exception.what());
+    } catch (...) {
+        copy_error(error, capacity, "无法读取 BT 下载路径切换结果");
+    }
+    return -1;
+}
+
+int dw_bt_enable_download(void* torrent, const std::uint32_t* selected, std::size_t count,
+                          char* error, std::size_t capacity) noexcept {
+    try {
+        const auto& handle = *static_cast<lt::torrent_handle*>(torrent);
+        const auto info = handle.torrent_file();
+        if (!info) throw std::runtime_error("缺少 BT 文件元数据");
+#if LIBTORRENT_VERSION_NUM >= 20100
+        const auto& files = info->layout();
+#else
+        const auto& files = info->files();
+#endif
+        std::vector<lt::download_priority_t> priorities(files.num_files(), lt::dont_download);
+        for (std::size_t i = 0; i < count; ++i) {
+            if (selected[i] < priorities.size())
+                priorities[selected[i]] = lt::default_priority;
+        }
+        handle.prioritize_files(priorities);
+        handle.unset_flags(lt::torrent_flags::upload_mode);
+        return 0;
+    } catch (const std::exception& exception) {
+        copy_error(error, capacity, exception.what());
+    } catch (...) {
+        copy_error(error, capacity, "无法启用 BT 正文下载");
+    }
+    return -1;
+}
+
 int dw_bt_remove(void* session, void* torrent) noexcept {
     const std::unique_ptr<lt::torrent_handle> handle(static_cast<lt::torrent_handle*>(torrent));
     auto& owner = *static_cast<DownloadSession*>(session);
@@ -361,6 +446,7 @@ int dw_bt_remove(void* session, void* torrent) noexcept {
         }
         owner.session.remove_torrent(*handle);
         owner.tracker_failures.erase(*handle);
+        owner.moves.erase(*handle);
         return paused ? 0 : 1;
     } catch (...) {
         return -1;

@@ -13,14 +13,6 @@ pub(crate) enum Protocol {
     Torrent = 1,
 }
 
-/// 调用线程直接交给下载引擎的控制操作。
-#[derive(Clone, Copy)]
-pub(crate) enum EngineControl {
-    Pause,
-    Resume,
-    Delete { delete_files: bool },
-}
-
 /// 管理器使用的自有参数，调用结束后也可安全保留。
 #[derive(Clone, Default, Deserialize)]
 pub(crate) struct TaskParams {
@@ -114,6 +106,16 @@ pub(crate) struct TaskFile {
 }
 
 impl TaskFile {
+    pub(crate) fn downloaded_bytes(&self) -> Option<u64> {
+        self.segments.as_ref().map(|segments| {
+            segments
+                .iter()
+                .filter(|segment| segment.status == SegmentStatus::Downloaded)
+                .map(|segment| segment.end.saturating_sub(segment.start))
+                .sum()
+        })
+    }
+
     /// 保留原始文件索引，物理路径在可定位时由任务提供。
     pub fn snapshot(&self, task_id: &str) -> TaskFileFfi {
         TaskFileFfi {
@@ -127,13 +129,7 @@ impl TaskFile {
             path: self.relative_path.clone(),
             full_path: None,
             size: self.size,
-            downloaded: self.segments.as_ref().map(|segments| {
-                segments
-                    .iter()
-                    .filter(|segment| segment.status == SegmentStatus::Downloaded)
-                    .map(|segment| segment.end.saturating_sub(segment.start))
-                    .sum()
-            }),
+            downloaded: self.downloaded_bytes(),
             selected: Some(self.selected),
             is_directory: false,
             task_id: Some(task_id.to_owned()),
@@ -164,8 +160,6 @@ pub(crate) enum SegmentStatus {
 /// HTTP 用实体校验信息复用分片。BT 保存原始 resume 数据。
 #[derive(Clone, Default)]
 pub(crate) struct TaskExtents {
-    /// HTTP 重定向后的地址。
-    pub http_effective_url: Option<String>,
     /// HTTP 强 ETag，保留原始响应头字节。
     pub http_etag: Option<Vec<u8>>,
     /// 检查点对应的资源大小。

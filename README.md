@@ -8,7 +8,7 @@
 | --- | --- |
 | [src/lib.rs](src/lib.rs) | crate 入口。用 `pub mod http` 对外开放 HTTP 引擎。 |
 | [src/http/types.rs](src/http/types.rs) | 下载参数、探测结果、续传记录和错误类型。先看这里认识输入和输出。 |
-| [src/http/mod.rs](src/http/mod.rs) | 引擎入口。管理任务和请求名额、限速、分片调度与暂停收尾。 |
+| [src/http/mod.rs](src/http/mod.rs) | 引擎入口。管理请求名额、限速、分片调度与暂停收尾。 |
 | [src/http/protocol.rs](src/http/protocol.rs) | 用 reqwest 发请求，解析和校验 Range 响应。 |
 | [src/http/storage.rs](src/http/storage.rs) | 在阻塞线程里打开文件、按偏移写入和同步。 |
 | [tests/http.rs](tests/http.rs) | 用本地 HTTP 服务验证顺序下载、暂停续传和文件内容。 |
@@ -17,7 +17,7 @@
 
 ## 一次下载怎么走
 
-1. 从 `HttpEngine::download` 开始。任务先取得并发名额，再探测服务器是否支持 Range。
+1. 调度器统一分配 HTTP 和 BT 任务名额。HTTP 首次下载沿用探测响应，恢复时重新探测。独立使用 `HttpEngine::new(max_requests)` 时，请调用方自行管理任务数量。
 2. 支持 Range 且有强 ETag 时，由 `ranged` 调度分片。其他情况由 `sequential` 读取完整响应。
 3. `copy_body` 每读到一块就调用 `storage::write_at`。写成功后更新偏移，再检查共享限速额度。
 4. 暂停时调用 `CancellationToken::cancel()`，等待下载返回。分片会等正在进行的写入结束，再同步文件并返回 `Outcome::Paused`。如果带有 `checkpoint`，下次交回同一个 URL 和目标路径即可尝试续传。

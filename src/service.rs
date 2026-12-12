@@ -5,7 +5,7 @@ pub(crate) mod response;
 use response::{ApiResponse, ParsedTaskFfi};
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     ffi::{CString, c_char},
     path::Path,
     sync::{
@@ -29,7 +29,7 @@ static NEXT_BATCH_ID: AtomicU64 = AtomicU64::new(1);
 #[derive(Default)]
 struct Delivery {
     callback: Option<ProgressCallback>,
-    pending: VecDeque<TaskFfi>,
+    pending: HashMap<TaskKey, TaskFfi>,
     in_flight: Option<(u64, CString)>,
 }
 
@@ -50,7 +50,9 @@ impl Events {
             return false;
         }
         let needs_wake = delivery.pending.is_empty();
-        delivery.pending.push_back(task);
+        // Flutter 尚未领取上一批时，每个任务只保留最后一次变动（包括删除）。
+        let key = (task.app_id.clone(), task.protocol, task.task_id.clone());
+        delivery.pending.insert(key, task);
         needs_wake
     }
 
@@ -70,7 +72,14 @@ impl Events {
             if delivery.pending.is_empty() || delivery.in_flight.is_some() {
                 return;
             }
-            (callback, delivery.pending.drain(..).collect::<Vec<_>>())
+            (
+                callback,
+                delivery
+                    .pending
+                    .drain()
+                    .map(|(_, task)| task)
+                    .collect::<Vec<_>>(),
+            )
         };
         let task_count = tasks.len();
         let json = encode(tasks);
@@ -120,11 +129,9 @@ impl Service {
         let scheduler = thread::Builder::new()
             .name("download-scheduler".into())
             .spawn(move || {
-                loop {
-                    match wait.recv_timeout(Duration::from_millis(250)) {
-                        Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    }
+                while let Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) =
+                    wait.recv_timeout(Duration::from_millis(250))
+                {
                     if let Ok(mut manager) = worker.try_lock() {
                         crate::logging::with_logging(|| manager.schedule(&handle));
                     }
@@ -173,20 +180,29 @@ impl Service {
     }
 
     /// 等待引擎停止写盘。等待期间管理器可以处理其他任务。
-    fn stop_run(&self, params: &TaskParams, status: Status) -> TaskResult<()> {
-        let running = self.lock_manager().take_run(params)?;
-        if let Some((key, run)) = running {
-            tracing::info!(?status, "等待后台作业停止，任务 {}", key.2);
+    fn stop_task(&self, params: TaskParams, delete: bool) -> TaskResult<()> {
+        let lock = self.task_operation_lock(&params)?;
+        let _operation = lock.lock().unwrap_or_else(|error| error.into_inner());
+        let mut manager = self.lock_manager();
+        if let Some((key, run)) = manager.take_run(&params)? {
+            // 只在等待引擎退出时释放管理器锁。排队任务必须在同一临界区内暂停或删除。
+            drop(manager);
+            tracing::info!(delete, "等待后台作业停止，任务 {}", key.2);
             let finished = self.runtime.block_on(run.finish());
-            let mut manager = self.lock_manager();
-            if let Err(error) =
-                manager.apply_run(self.runtime.handle(), &key, finished, Some(status))
-            {
+            manager = self.lock_manager();
+            if let Err(error) = manager.apply_run(&key, finished, Some(Status::Paused)) {
                 manager.fail_run(&key, error.1.clone());
                 return Err(error);
             }
+            if !delete {
+                return Ok(());
+            }
         }
-        Ok(())
+        if delete {
+            manager.delete_task(params)
+        } else {
+            manager.pause_task(params)
+        }
     }
 
     pub fn set_progress_callback(&self, callback: Option<ProgressCallback>) {
@@ -238,10 +254,7 @@ impl Service {
     }
 
     pub fn pause_task(&self, params: TaskParams) -> TaskResult<()> {
-        let lock = self.task_operation_lock(&params)?;
-        let _operation = lock.lock().unwrap_or_else(|error| error.into_inner());
-        self.stop_run(&params, Status::Paused)?;
-        self.lock_manager().pause_task(params)
+        self.stop_task(params, false)
     }
 
     pub fn resume_task(&self, params: TaskParams) -> TaskResult<()> {
@@ -253,10 +266,7 @@ impl Service {
     }
 
     pub fn delete_task(&self, params: TaskParams) -> TaskResult<()> {
-        let lock = self.task_operation_lock(&params)?;
-        let _operation = lock.lock().unwrap_or_else(|error| error.into_inner());
-        self.stop_run(&params, Status::Paused)?;
-        self.lock_manager().delete_task(params)
+        self.stop_task(params, true)
     }
 
     pub fn get_task(&self, params: TaskParams) -> TaskResult<TaskFfi> {
@@ -297,10 +307,10 @@ impl Drop for Service {
         self.set_progress_callback(None);
         self.lock_manager().set_task_events(None);
         drop(self.wake.take());
-        if let Some(scheduler) = self.scheduler.take() {
-            if scheduler.join().is_err() {
-                tracing::error!("调度线程异常退出");
-            }
+        if let Some(scheduler) = self.scheduler.take()
+            && scheduler.join().is_err()
+        {
+            tracing::error!("调度线程异常退出");
         }
         let runs = self.lock_manager().drain_runs();
         tracing::info!(
@@ -310,9 +320,7 @@ impl Drop for Service {
         for (key, run) in runs {
             let finished = self.runtime.block_on(run.finish());
             let mut manager = self.lock_manager();
-            if let Err((_, error)) =
-                manager.apply_run(self.runtime.handle(), &key, finished, Some(Status::Queued))
-            {
+            if let Err((_, error)) = manager.apply_run(&key, finished, Some(Status::Queued)) {
                 manager.fail_run(&key, error);
             }
         }

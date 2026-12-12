@@ -11,7 +11,7 @@ use std::{
 use crate::http::HttpEngine;
 
 use crate::{
-    task::{EngineControl, Protocol, TaskFfi, TaskFileFfi, TaskParams},
+    task::{Protocol, TaskFfi, TaskFileFfi, TaskParams},
     torrent::TorrentEngine,
 };
 
@@ -102,6 +102,8 @@ pub(crate) struct Manager {
     store: TaskStore,
     task_events: Option<Box<dyn Fn(TaskFfi) + Send>>,
     running: HashMap<TaskKey, scheduler::Run>,
+    /// 同步操作在锁外等待引擎退出期间，仍然占用任务名额。
+    stopping: std::collections::HashSet<TaskKey>,
 }
 
 impl Manager {
@@ -117,7 +119,12 @@ impl Manager {
         let mut requeued = 0;
         for mut task in store.load(None, Some(false), None).map_err(failed)? {
             task.resolve(&config);
-            if matches!(task.status, Status::Downloading | Status::Resolving) {
+            if task.status == Status::Deleting {
+                // 上次可能只删除了部分文件，不在启动时自动删除同名新文件。
+                task.status = Status::Error;
+                task.message = "上次删除未完成，请重新删除任务".into();
+                store.save_status(&task).map_err(failed)?;
+            } else if matches!(task.status, Status::Downloading | Status::Resolving) {
                 task.status = Status::Queued;
                 if task.protocol == Protocol::Http {
                     task.total_done = task.http_total_done();
@@ -127,7 +134,7 @@ impl Manager {
             }
             tasks.insert(task_key(&task), task);
         }
-        let engine = HttpEngine::new(config.max_concurrent_downloads, 32).map_err(failed)?;
+        let engine = HttpEngine::new(32).map_err(failed)?;
         engine.set_rate(config.dl_rate_limit);
         let mut torrent = TorrentEngine::default();
         torrent.set_rate(config.dl_rate_limit);
@@ -146,6 +153,7 @@ impl Manager {
             store,
             task_events: None,
             running: HashMap::new(),
+            stopping: Default::default(),
         })
     }
 
@@ -167,8 +175,6 @@ impl Manager {
         {
             return Err(input("运行期间不能更换 App 标识或工作目录"));
         }
-        self.engine
-            .set_max_downloads(config.max_concurrent_downloads);
         self.engine.set_rate(config.dl_rate_limit);
         self.torrent.set_rate(config.dl_rate_limit);
         tracing::info!(
@@ -315,7 +321,7 @@ impl Manager {
         match task.status {
             Status::Deleting => Err(failed("任务正在删除")),
             Status::Completed | Status::Paused => Ok(()),
-            _ => self.set_status(task, EngineControl::Pause, Status::Paused),
+            _ => self.set_status(task, Status::Paused),
         }
     }
 
@@ -325,12 +331,30 @@ impl Manager {
         match task.status {
             Status::Deleting => Err(failed("任务正在删除")),
             Status::Completed | Status::Queued | Status::Downloading | Status::Resolving => Ok(()),
-            _ => self.set_status(task, EngineControl::Resume, Status::Queued),
+            _ => self.set_status(task, Status::Queued),
         }
     }
 
     /// 操作锁使用任务的主标识，磁力链接的别名也会落到同一把锁。
     pub(crate) fn operation_key(&self, params: &TaskParams) -> TaskResult<TaskKey> {
+        let protocol = self.protocol(params)?;
+        let id = params
+            .task_id
+            .as_deref()
+            .ok_or_else(|| input("缺少任务标识"))?;
+        let key = (
+            params.app_id.clone(),
+            protocol,
+            if protocol == Protocol::Torrent {
+                id.to_ascii_lowercase()
+            } else {
+                id.to_owned()
+            },
+        );
+        if self.tasks.contains_key(&key) {
+            return Ok(key);
+        }
+        // 混合种子的另一种哈希和已完成任务需要进一步查找。
         self.require_task(params).map(|task| task_key(&task))
     }
 
@@ -344,19 +368,14 @@ impl Manager {
             .ok_or_else(|| failed("任务不存在"))
     }
 
-    /// 引擎成功后提交任务新状态，磁盘保存失败时保留原内存记录。
-    fn set_status(
-        &mut self,
-        mut task: Task,
-        action: EngineControl,
-        status: Status,
-    ) -> TaskResult<()> {
+    /// 仅提交任务新状态，磁盘保存失败时保留原内存记录。
+    fn set_status(&mut self, mut task: Task, status: Status) -> TaskResult<()> {
         let previous = task.status;
-        self.control_engine(&task, action)?;
+
         task.status = status;
         task.message.clear();
         task.modified_at = now().max(task.modified_at.saturating_add(1));
-        self.store.save(&task).map_err(failed)?;
+        self.store.save_status(&task).map_err(failed)?;
         tracing::info!(?previous, ?status, "任务状态已保存，任务 {}", task.task_id);
         let id = task_key(&task);
         self.tasks.insert(id.clone(), task);
@@ -373,13 +392,13 @@ impl Manager {
         task.delete_files = delete_files;
         task.status = Status::Deleting;
         task.modified_at = now().max(task.modified_at.saturating_add(1));
-        self.store.save(&task).map_err(failed)?;
+        self.store.save_status(&task).map_err(failed)?;
         self.tasks.insert(id.clone(), task.clone());
         tracing::info!(delete_files, "开始清理任务，任务 {}", task.task_id);
-        if let Err(error) = self.control_engine(&task, EngineControl::Delete { delete_files }) {
+        if delete_files && let Err(error) = Self::delete_files(&task) {
             task.status = Status::Error;
             task.message = error.1.clone();
-            match self.store.save(&task) {
+            match self.store.save_status(&task) {
                 Ok(()) => {
                     self.tasks.insert(id.clone(), task);
                 }
@@ -402,22 +421,19 @@ impl Manager {
         Ok(())
     }
 
-    /// 直接调用所属引擎，不通过调度线程转发。
-    fn control_engine(&self, task: &Task, action: EngineControl) -> Result<(), (u8, String)> {
+    /// 只有明确要求清理物理文件时才调用引擎。
+    fn delete_files(task: &Task) -> TaskResult<()> {
         match task.protocol {
             Protocol::Http => {
-                let path = task.files.first().and_then(|file| task.file_path(file));
-                if matches!(action, EngineControl::Delete { delete_files: true })
-                    && !task.files.is_empty()
-                    && path.is_none()
-                {
-                    return Err(failed("任务的保存目录未解析或文件路径无效"));
-                }
-                self.engine
-                    .control_task(action, path.as_deref())
-                    .map_err(failed)
+                let Some(file) = task.files.first() else {
+                    return Ok(());
+                };
+                let path = task
+                    .file_path(file)
+                    .ok_or_else(|| failed("任务的保存目录未解析或文件路径无效"))?;
+                HttpEngine::delete_file(&path).map_err(failed)
             }
-            Protocol::Torrent => TorrentEngine::control(task, action),
+            Protocol::Torrent => TorrentEngine::delete_files(task),
         }
     }
 
@@ -493,6 +509,9 @@ impl Manager {
             },
         };
         if let Some(mut current) = existing {
+            if self.stopping.contains(&task_key(&current)) {
+                return Err(failed("任务正在停止"));
+            }
             if current.status == Status::Deleting {
                 return Err(failed("任务正在删除"));
             }
@@ -516,7 +535,11 @@ impl Manager {
                 } else {
                     parsed.extents.btih.or(updated.extents.btih)
                 };
-                changed = updated.name != current.name
+                if updated.wrapper_path.is_none() && !updated.files.is_empty() {
+                    self.prepare_torrent_path(&mut updated)?;
+                }
+                changed = updated.wrapper_path != current.wrapper_path
+                    || updated.name != current.name
                     || updated.total_size != current.total_size
                     || updated.files != current.files
                     || updated.magnet_url != current.magnet_url
@@ -530,6 +553,12 @@ impl Manager {
                 }
                 if changed || seed.is_some() {
                     self.save_added_task(&mut updated, seed.map(|bytes| (seed_hash, bytes)))?;
+                    // 文件选择改变时先停止旧作业，回收后按最新索引重新调度。
+                    if updated.files != current.files
+                        && let Some(run) = self.running.get_mut(&task_key(&updated))
+                    {
+                        run.requeue();
+                    }
                     if updated.status != Status::Completed {
                         self.tasks.insert(task_key(&updated), updated.clone());
                     }
@@ -558,6 +587,9 @@ impl Manager {
             && let Some(selection) = params.file_selection.as_deref()
         {
             Self::select_files(&mut task, selection)?;
+        }
+        if protocol == Protocol::Torrent && !task.files.is_empty() {
+            self.prepare_torrent_path(&mut task)?;
         }
         self.save_added_task(&mut task, seed.map(|bytes| (seed_hash, bytes)))?;
         tracing::info!(?protocol, status = ?task.status, files = task.files.len(), "新任务已保存，任务 {}", task.task_id);
@@ -601,17 +633,27 @@ impl Manager {
 
     /// 使用原始文件索引更新全量选择，计算实际待下载大小。
     fn select_files(task: &mut Task, indices: &[u32]) -> Result<(), (u8, String)> {
-        if indices
-            .iter()
-            .any(|&index| !task.files.iter().any(|file| file.index == index))
+        let selected: std::collections::HashSet<_> = indices.iter().copied().collect();
+        if !selected.is_empty()
+            && task
+                .files
+                .iter()
+                .filter(|f| selected.contains(&f.index))
+                .count()
+                != selected.len()
         {
             return Err(input("所选文件索引不存在"));
         }
         let mut added = false;
+        let mut changed = false;
         for file in &mut task.files {
-            let selected = indices.is_empty() || indices.contains(&file.index);
-            added |= selected && !file.selected;
-            file.selected = selected;
+            let next = selected.is_empty() || selected.contains(&file.index);
+            changed |= next != file.selected;
+            added |= next && !file.selected;
+            file.selected = next;
+        }
+        if !changed {
+            return Ok(());
         }
         if !task.files.is_empty() {
             task.total_size = Some(
@@ -622,6 +664,7 @@ impl Manager {
                     .sum(),
             );
         }
+        task.refresh_selected_progress();
         if added && task.status == Status::Completed {
             task.status = Status::Queued;
             task.completed_at = 0;
@@ -728,6 +771,37 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_deletion_can_be_retried_after_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = Config {
+            client_id: "fixture".into(),
+            save_path_map: HashMap::from([("document".into(), temp.path().to_owned())]),
+            default_save_key: "document".into(),
+            max_concurrent_downloads: 1,
+            dl_rate_limit: 0,
+            max_retries: 0,
+            network_type: 1,
+            allow_mobile_data: false,
+        };
+        let params = TaskParams {
+            app_id: config.client_id.clone(),
+            protocol: Some(Protocol::Http),
+            task_id: Some("https://example.test/interrupted".into()),
+            ..Default::default()
+        };
+        let mut manager = Manager::new(config.clone()).unwrap();
+        manager.add_task(params.clone()).unwrap();
+        let mut task = manager.require_task(&params).unwrap();
+        task.status = Status::Deleting;
+        manager.store.save_status(&task).unwrap();
+        drop(manager);
+        let mut manager = Manager::new(config).unwrap();
+        assert_eq!(manager.require_task(&params).unwrap().status, Status::Error);
+        manager.delete_task(params.clone()).unwrap();
+        assert!(manager.require_task(&params).is_err());
+    }
+
+    #[test]
     fn startup_only_keeps_unfinished_tasks_in_memory() {
         let temp = tempfile::tempdir().unwrap();
         let config = Config {
@@ -828,7 +902,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let documents = root.join("Documents");
-        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(root).unwrap();
         let payload = b"d4:infod5:filesld6:lengthi1e4:pathl5:a.txteed4:attr1:p6:lengthi31e4:pathl4:.pad2:31eed6:lengthi2e4:pathl5:b.txteee4:name7:example12:piece lengthi64e6:pieces20:00000000000000000000ee";
         let parsed = TorrentEngine::parse_bytes(&TaskParams::default(), payload, false).unwrap();
         let id = parsed.task_id;
@@ -879,6 +953,29 @@ mod tests {
         assert_eq!(added.status, 4);
         assert_eq!(added.total_size, Some(2));
         assert_eq!(fs::read(documents.join(&relative)).unwrap(), payload);
+        // 旧作业只下载了索引 0，当前选择已变成索引 2，不可标记为完成。
+        let key = manager.operation_key(&identity).unwrap();
+        manager
+            .apply_run(
+                &key,
+                scheduler::FinishedRun::Torrent {
+                    result: Ok(true),
+                    selected: vec![0],
+                    done: 1,
+                },
+                None,
+            )
+            .unwrap();
+        let current = &manager.tasks[&key];
+        assert_eq!(current.status, Status::Queued);
+        assert!(!current.files[0].selected && current.files[1].selected);
+        assert_eq!(current.total_done, 0);
+        let mut choice = current.clone();
+        choice.bt_file_progress = vec![1, 0, 1];
+        Manager::select_files(&mut choice, &[0, 2]).unwrap();
+        assert_eq!((choice.total_size, choice.total_done), (Some(3), 2));
+        Manager::select_files(&mut choice, &[2]).unwrap();
+        assert_eq!((choice.total_size, choice.total_done), (Some(2), 1));
         manager.pause_task(params.clone()).unwrap();
         let updated_seed = [b"d8:announce8:http://x".as_slice(), &payload[1..]].concat();
         fs::write(&source, &updated_seed).unwrap();
@@ -967,5 +1064,6 @@ mod tests {
         let (preview, archive) = manager.prepare_parse(magnet).unwrap()().unwrap();
         assert!(preview.files.is_empty());
         assert!(archive.is_none());
+        assert!(!moved_documents.join(&relative).exists());
     }
 }

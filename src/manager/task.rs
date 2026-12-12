@@ -185,29 +185,26 @@ impl Task {
 
     /// 从文件已下载区间构造引擎续传参数。
     pub(crate) fn http_checkpoint(&self) -> Option<Checkpoint> {
-        let http_file = self.files.iter().find(|file| file.index == 0);
-        (|| {
-            if self.protocol != Protocol::Http {
-                return None;
-            }
-            let file = http_file?;
-            let path = self.file_path(file)?;
-            let segments = file.segments.as_ref()?;
-            let size = self.extents.http_content_length?;
-            let etag = self.extents.http_etag.clone()?;
-            let ranges: Vec<_> = segments
-                .iter()
-                .filter(|s| s.status == SegmentStatus::Downloaded)
-                .map(|s| s.start..s.end)
-                .collect();
-            (!ranges.is_empty()).then(|| Checkpoint {
-                path,
-                url: self.task_id.clone(),
-                size,
-                etag,
-                ranges,
-            })
-        })()
+        if self.protocol != Protocol::Http {
+            return None;
+        }
+        let file = self.files.first()?;
+        let path = self.file_path(file)?;
+        let segments = file.segments.as_ref()?;
+        let size = self.extents.http_content_length?;
+        let etag = self.extents.http_etag.clone()?;
+        let ranges: Vec<_> = segments
+            .iter()
+            .filter(|s| s.status == SegmentStatus::Downloaded)
+            .map(|s| s.start..s.end)
+            .collect();
+        (!ranges.is_empty()).then(|| Checkpoint {
+            path,
+            url: self.task_id.clone(),
+            size,
+            etag,
+            ranges,
+        })
     }
 
     /// 将已同步的 HTTP 检查点转成完整的文件覆盖区间。
@@ -238,12 +235,9 @@ impl Task {
     /// 汇总已持久化的文件覆盖区间。临时写入量不计入重启后的进度。
     pub(crate) fn http_total_done(&self) -> u64 {
         self.files
-            .iter()
-            .filter_map(|file| file.segments.as_ref())
-            .flatten()
-            .filter(|segment| segment.status == SegmentStatus::Downloaded)
-            .map(|segment| segment.end - segment.start)
-            .sum()
+            .first()
+            .and_then(TaskFile::downloaded_bytes)
+            .unwrap_or_default()
     }
 
     /// 按 0.1% 进度记录最近样本，完成时将每 20 槽聚合成 1 个归档点。
@@ -286,6 +280,23 @@ impl Task {
         }
     }
 
+    /// 只汇总当前选中文件的已校验字节，已完成文件可从持久化区间恢复。
+    pub(super) fn refresh_selected_progress(&mut self) {
+        self.total_done = self
+            .files
+            .iter()
+            .filter(|file| file.selected)
+            .filter_map(|file| self.bt_downloaded(file))
+            .sum();
+    }
+
+    fn bt_downloaded(&self, file: &TaskFile) -> Option<u64> {
+        self.bt_file_progress
+            .get(file.index as usize)
+            .map(|&bytes| file.size.map_or(bytes, |size| bytes.min(size)))
+            .or_else(|| file.downloaded_bytes())
+    }
+
     /// 根据任务目录和已登记的相对文件路径构造实际路径。
     pub(crate) fn file_path(&self, file: &TaskFile) -> Option<PathBuf> {
         (!self.directory.as_os_str().is_empty() && valid_relative(&file.relative_path))
@@ -295,10 +306,8 @@ impl Task {
     pub(super) fn file_snapshot(&self, file: &TaskFile) -> TaskFileFfi {
         let mut result = file.snapshot(&self.task_id);
         result.full_path = self.file_path(file);
-        if self.protocol == Protocol::Torrent
-            && let Some(&bytes) = self.bt_file_progress.get(file.index as usize)
-        {
-            result.downloaded = Some(file.size.map_or(bytes, |size| bytes.min(size)));
+        if self.protocol == Protocol::Torrent {
+            result.downloaded = self.bt_downloaded(file);
         }
         if self.protocol == Protocol::Http
             && (self.status == Status::Downloading || result.downloaded.is_none())

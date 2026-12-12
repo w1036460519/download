@@ -263,6 +263,7 @@ mod tests {
         unsafe {
             assert_eq!(read(init(config.as_ptr()))["code"], 0);
             set_progress_callback(Some(on_push));
+            let mut changes = Vec::new();
             for call in [
                 add_task as unsafe extern "C" fn(_) -> _,
                 pause_task,
@@ -273,9 +274,7 @@ mod tests {
                     result,
                     serde_json::json!({"code": 0, "msg": "", "data": null})
                 );
-            }
-            let mut changes = Vec::new();
-            while changes.len() < 3 {
+                // 每次操作后及时领取，验证单次状态变化。
                 let (id, address) = wakes.recv_timeout(Duration::from_secs(2)).unwrap();
                 let pointer = address as *mut c_char;
                 let owned = claim_task_event(id, pointer);
@@ -299,6 +298,24 @@ mod tests {
             assert_eq!(read(resume_task(params.as_ptr()))["code"], 0);
             assert_eq!(read(get_task(params.as_ptr()))["data"]["protocol"], "http");
             assert!(wakes.try_recv().is_err());
+            // 第一批尚未领取时，后续多次变更合并为最新状态。
+            assert_eq!(read(pause_task(params.as_ptr()))["code"], 0);
+            let (id, address) = wakes.recv_timeout(Duration::from_secs(2)).unwrap();
+            for call in [
+                resume_task as unsafe extern "C" fn(_) -> _,
+                pause_task,
+                resume_task,
+            ] {
+                assert_eq!(read(call(params.as_ptr()))["code"], 0);
+            }
+            assert_eq!(
+                read(claim_task_event(id, address as *mut c_char))["data"][0]["status"],
+                1
+            );
+            let (id, address) = wakes.recv_timeout(Duration::from_secs(2)).unwrap();
+            let batch = read(claim_task_event(id, address as *mut c_char));
+            assert_eq!(batch["data"].as_array().unwrap().len(), 1);
+            assert_eq!(batch["data"][0]["status"], 4);
             assert_eq!(
                 read(delete_task(params.as_ptr())),
                 serde_json::json!({"code": 0, "msg": "", "data": null})

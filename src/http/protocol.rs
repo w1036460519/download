@@ -7,7 +7,7 @@ use reqwest::{
     header::{self, HeaderValue},
 };
 
-use super::{CancellationToken, DownloadError, HttpEngine, Metadata, permit};
+use super::{CancellationToken, DownloadError, HttpEngine, Metadata};
 
 impl HttpEngine {
     /// 发送可取消的 GET 请求，按需携带 Range 和 If-Range 请求头。
@@ -98,8 +98,7 @@ impl HttpEngine {
         url: Url,
         cancel: &CancellationToken,
     ) -> Result<Metadata, DownloadError> {
-        let _permit = permit(&self.requests, cancel).await?;
-        Ok(self.inspect(url, cancel).await?.0)
+        Ok(self.prepare(url, cancel).await?.metadata)
     }
 
     /// 如果探测得到 200，把正文交给顺序下载，省去第二次 GET。
@@ -277,7 +276,7 @@ fn file_name(disposition: Option<&HeaderValue>, url: &Url) -> String {
     }
     plain
         .or_else(|| {
-            let segment = url.path_segments()?.filter(|s| !s.is_empty()).next_back()?;
+            let segment = url.path_segments()?.rfind(|s| !s.is_empty())?;
             let decoded = percent_decode_str(segment).decode_utf8_lossy();
             safe_file_name(&decoded)
         })
@@ -321,7 +320,7 @@ mod tests {
                 )
                 .unwrap();
         });
-        let engine = HttpEngine::new(1, 1).unwrap();
+        let engine = HttpEngine::new(1).unwrap();
         let task = engine
             .parse_task(&TaskParams {
                 task_id: Some(url),

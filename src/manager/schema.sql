@@ -35,7 +35,6 @@ CREATE TABLE IF NOT EXISTS task_files (
 CREATE TABLE IF NOT EXISTS task_extents (
     task_id INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
     format_version INTEGER NOT NULL,
-    http_effective_url TEXT,
     http_etag BLOB,
     http_content_length INTEGER,
     bt_resume_blob BLOB,

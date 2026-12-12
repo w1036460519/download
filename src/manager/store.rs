@@ -62,7 +62,7 @@ impl TaskStore {
              FROM task_files WHERE task_id=?1 ORDER BY file_index",
         )?;
         let mut extents = self.0.prepare(
-            "SELECT format_version, http_effective_url, http_etag, http_content_length, bt_resume_blob, btih
+            "SELECT format_version, http_etag, http_content_length, bt_resume_blob, btih
              FROM task_extents WHERE task_id=?1",
         )?;
         let mut rows = stmt.query(params![
@@ -128,11 +128,10 @@ impl TaskStore {
                     Ok((
                         row.get::<_, u32>(0)?,
                         TaskExtents {
-                            http_effective_url: row.get(1)?,
-                            http_etag: row.get(2)?,
-                            http_content_length: optional_u64(row, 3)?,
-                            bt_resume_blob: row.get(4)?,
-                            btih: row.get(5)?,
+                            http_etag: row.get(1)?,
+                            http_content_length: optional_u64(row, 2)?,
+                            bt_resume_blob: row.get(3)?,
+                            btih: row.get(4)?,
                         },
                     ))
                 })
@@ -153,6 +152,27 @@ impl TaskStore {
         let tx = self.0.transaction()?;
         Self::write(&tx, task)?;
         tx.commit()?;
+        Ok(())
+    }
+
+    /// 纯状态切换不重写文件列表和断点。
+    pub fn save_status(&self, task: &Task) -> Result<()> {
+        let changed = self.0.execute(
+            "UPDATE tasks SET status=?1, updated_at=?2, last_error=?3, delete_files=?4
+             WHERE app_id=?5 AND protocol=?6 AND task_id=?7",
+            params![
+                serde_json::to_string(&task.status)?,
+                i64::try_from(task.modified_at)?,
+                task.message,
+                task.delete_files,
+                task.client_id,
+                task.protocol as u8,
+                task.task_id
+            ],
+        )?;
+        if changed != 1 {
+            return Err("更新状态时任务不存在".into());
+        }
         Ok(())
     }
 
@@ -213,19 +233,15 @@ impl TaskStore {
             ])?;
         }
         let ext = &task.extents;
-        if ext.http_effective_url.is_some()
-            || ext.http_etag.is_some()
-            || ext.bt_resume_blob.is_some()
-            || ext.btih.is_some()
-        {
+        if ext.http_etag.is_some() || ext.bt_resume_blob.is_some() || ext.btih.is_some() {
             tx.execute(
-                "INSERT INTO task_extents (task_id,format_version,http_effective_url,http_etag,
-                 http_content_length,bt_resume_blob,btih,updated_at) VALUES (?1,1,?2,?3,?4,?5,?6,?7)
+                "INSERT INTO task_extents (task_id,format_version,http_etag,
+                 http_content_length,bt_resume_blob,btih,updated_at) VALUES (?1,1,?2,?3,?4,?5,?6)
                  ON CONFLICT(task_id) DO UPDATE SET format_version=excluded.format_version,
-                 http_effective_url=excluded.http_effective_url,http_etag=excluded.http_etag,
+                 http_etag=excluded.http_etag,
                  http_content_length=excluded.http_content_length,bt_resume_blob=excluded.bt_resume_blob, btih=excluded.btih,
                  updated_at=excluded.updated_at",
-                params![row_id, ext.http_effective_url, ext.http_etag, ext.http_content_length.map(i64::try_from).transpose()?,
+                params![row_id, ext.http_etag, ext.http_content_length.map(i64::try_from).transpose()?,
                     ext.bt_resume_blob, ext.btih, i64::try_from(task.modified_at)?],
             )?;
         } else {
@@ -303,6 +319,10 @@ mod tests {
         let mut db = TaskStore::open(work).unwrap();
         task.total_done = task.http_total_done();
         db.save(&task).unwrap();
+        // 单独保存状态时，即便传入的快照没有文件，也不能清空原有断点。
+        task.files.clear();
+        task.status = Status::Paused;
+        db.save_status(&task).unwrap();
         drop(db);
 
         let db = TaskStore::open(work).unwrap();
@@ -321,6 +341,7 @@ mod tests {
         };
         let mut task = db.load(Some("test"), None, None).unwrap().pop().unwrap();
         task.resolve(&config);
+        assert_eq!(task.status, Status::Paused);
         assert_eq!(task.total_done, 50);
         let target = new_documents.join("download/a (2)/a.bin");
         assert_eq!(task.file_path(&task.files[0]), Some(target.clone()));
