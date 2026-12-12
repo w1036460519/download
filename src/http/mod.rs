@@ -1,5 +1,6 @@
 //! HTTP 下载引擎。调用方分配目标路径，并在上一轮结束后启动续传。
 
+pub(crate) mod parts;
 mod protocol;
 
 mod storage;
@@ -42,9 +43,10 @@ pub(crate) struct Prepared {
 /// 克隆引擎会共享客户端、并发额度和令牌桶。
 #[derive(Clone)]
 pub struct HttpEngine {
-    client: Client,                  // HTTP 客户端。
-    requests: Arc<Semaphore>,        // 探测、整文件和分片请求共用的并发额度。
-    bucket: Arc<Mutex<Bucket>>,      // 所有下载任务共享的限速令牌桶。
+    client: Client,             // HTTP 客户端。
+    requests: Arc<Semaphore>,   // 探测、整文件和分片请求共用的并发额度。
+    bucket: Arc<Mutex<Bucket>>, // 所有下载任务共享的限速令牌桶。
+    parts: Option<parts::Parts>,
     written: Option<Arc<AtomicU64>>, // 当前任务已写入文件的字节数，供任务管理器读取进度。
     retries: u32,                    // 单个分片首次请求失败后的最大重试次数。
 }
@@ -104,6 +106,7 @@ impl HttpEngine {
             .build()?;
         Ok(Self {
             client,
+            parts: None,
             written: None,
             retries: 2,
 
@@ -159,9 +162,15 @@ impl HttpEngine {
     }
 
     /// 为单个任务绑定进度计数和重试次数，共用原引擎的请求额度和限速。
-    pub(crate) fn tracking(&self, written: Arc<AtomicU64>, retries: u32) -> Self {
+    pub(crate) fn tracking(
+        &self,
+        written: Arc<AtomicU64>,
+        parts: parts::Parts,
+        retries: u32,
+    ) -> Self {
         let mut engine = self.clone();
         engine.written = Some(written);
+        engine.parts = Some(parts);
         engine.retries = retries;
         engine
     }
@@ -276,6 +285,9 @@ impl HttpEngine {
             return Err(DownloadError::Cancelled);
         }
         let file = open_file(path.to_owned(), true).await?;
+        if let Some(parts) = &self.parts {
+            parts.reset(0, []);
+        }
         self.set_written(0);
         let mut offset = 0;
         let expected = response.as_ref().and_then(Response::content_length);
@@ -334,6 +346,9 @@ impl HttpEngine {
             }));
         }
         let file = open_file(job.path.clone(), completed.is_empty()).await?;
+        if let Some(parts) = &self.parts {
+            parts.reset(size, completed.iter().cloned());
+        }
         self.set_written(completed.iter().map(|range| range.end - range.start).sum());
         let missing = missing_ranges(size, &completed, DEFAULT_PARTS);
         tracing::info!(
@@ -514,6 +529,9 @@ impl HttpEngine {
                 .ok_or(DownloadError::InvalidResponse("下载正文超出指定区间"))?;
             let size = chunk.len();
             write_at(file, *offset, chunk).await?;
+            if let Some(parts) = &self.parts {
+                parts.record(*offset..next);
+            }
             *offset = next;
             if let Some(written) = &self.written {
                 written.fetch_add(size as u64, Ordering::Relaxed);

@@ -43,6 +43,9 @@ pub(crate) struct TaskFfi {
     pub total_size: Option<u64>,
     pub downloaded: u64,
     pub download_rate: f64,
+    pub upload_rate: Option<f64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub http_parts: Vec<crate::http::parts::HttpPart>,
     pub max_download_rate: f64,
     pub max_upload_rate: Option<f64>,
     pub download_rate_history: Vec<f64>,

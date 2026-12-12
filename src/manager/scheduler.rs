@@ -8,7 +8,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use tokio::{runtime::Handle, sync::oneshot, task::JoinHandle};
@@ -35,6 +35,7 @@ pub(crate) struct Run {
     written: Arc<AtomicU64>,
     previous: u64,
     sampled_at: Instant,
+    history_at: Option<Instant>,
 }
 
 struct HttpPathRequest {
@@ -152,6 +153,22 @@ impl Manager {
             .collect();
         for key in finished {
             let run = self.running.remove(&key).expect("运行记录存在");
+            // 小文件可能在首次定时采样前写完，使用本次实际新增字节和运行时长。
+            if run.torrent_progress.is_none()
+                && !run.requeue
+                && let Some(task) = self.tasks.get_mut(&key)
+                && task.status == Status::Downloading
+                && task.download_rate_history.is_empty()
+            {
+                let bytes = run.written.load(Ordering::Relaxed);
+                let elapsed = run.sampled_at.elapsed().as_secs_f64();
+                if bytes > run.previous && elapsed > 0.0 {
+                    task.rate = (bytes - run.previous) as f64 / elapsed;
+                    task.max_rate = task.max_rate.max(task.rate);
+                    task.total_done = bytes;
+                    task.sample_history(true);
+                }
+            }
             let requeue = run.requeue;
             let finished = runtime.block_on(run.finish());
             if let Err((_, error)) =
@@ -211,9 +228,11 @@ impl Manager {
         let url = reqwest::Url::parse(&task.task_id).map_err(failed)?;
         let previous = task.total_done;
         let written = Arc::new(AtomicU64::new(previous));
-        let engine = self
-            .engine
-            .tracking(written.clone(), self.config.max_retries);
+        let engine = self.engine.tracking(
+            written.clone(),
+            task.http_parts.clone(),
+            self.config.max_retries,
+        );
         let cancel = CancellationToken::new();
         let token = cancel.clone();
         let (job, http_path) = if let Some(file) = task.files.first() {
@@ -262,6 +281,7 @@ impl Manager {
                 written,
                 previous,
                 sampled_at: Instant::now(),
+                history_at: None,
             },
         );
         Ok(())
@@ -336,6 +356,7 @@ impl Manager {
                 written,
                 previous,
                 sampled_at: Instant::now(),
+                history_at: None,
             },
         );
         Ok(())
@@ -551,12 +572,17 @@ impl Manager {
                 continue;
             };
             let bytes = written.load(Ordering::Relaxed);
-            let rate = bytes.saturating_sub(*previous) as f64 / elapsed;
+            let mut rate = bytes.saturating_sub(*previous) as f64 / elapsed;
+            let mut upload = None;
             *previous = bytes;
             *sampled_at = Instant::now();
             let mut state_changed = false;
             if let Some(live) = torrent_progress {
                 let mut live = live.lock().unwrap_or_else(|error| error.into_inner());
+                // BT 校验旧文件也会增加完成字节数，实际传输速率以 libtorrent 为准。
+                let (down, up) = live.rates.unwrap_or_default();
+                rate = down;
+                upload = Some(up);
                 if let Some(files) = live.file_progress.take() {
                     task.bt_file_progress = files;
                 }
@@ -565,14 +591,30 @@ impl Manager {
                     state_changed = true;
                 }
             }
-            if task.total_done == bytes && task.rate == rate && !state_changed {
+            if task.total_done == bytes
+                && task.rate == rate
+                && task.upload_rate == upload
+                && !state_changed
+            {
                 continue;
             }
             task.rate = rate;
+            task.upload_rate = upload;
+            if let Some(up) = upload {
+                task.max_upload_rate = Some(task.max_upload_rate.unwrap_or_default().max(up));
+            }
             task.max_rate = task.max_rate.max(rate);
             task.total_done = bytes;
             task.modified_at = now().max(task.modified_at.saturating_add(1));
-            task.sample_history(rate);
+            if task.status == Status::Downloading {
+                let realtime = run
+                    .history_at
+                    .is_none_or(|at| at.elapsed() >= Duration::from_millis(500));
+                task.sample_history(realtime);
+                if realtime && !task.download_rate_history.is_empty() {
+                    run.history_at = Some(Instant::now());
+                }
+            }
             if let Some(sink) = &self.task_events {
                 sink(task.snapshot(false, false, &self.config));
             }
@@ -617,6 +659,10 @@ impl Manager {
                 match result {
                     Ok(Outcome::Completed { bytes }) => {
                         task.status = Status::Completed;
+                        if task.total_size.is_some() {
+                            task.total_done = bytes;
+                            task.sample_history(false);
+                        }
                         task.total_size = Some(bytes);
                         task.update_http_segments(None);
                     }
@@ -635,7 +681,11 @@ impl Manager {
                         task.update_http_segments(None);
                     }
                 }
+                if task.total_size.is_some_and(crate::http::parts::multiple) {
+                    task.supports_range = !task.http_parts.snapshot().is_empty();
+                }
                 task.total_done = task.http_total_done();
+                task.restore_parts();
                 self.finish_transfer(task, stop)
             }
             FinishedRun::Torrent {
@@ -691,7 +741,10 @@ impl Manager {
     fn finish_transfer(&mut self, mut task: Task, stop: Option<Status>) -> TaskResult<()> {
         if task.status == Status::Completed {
             task.completed_at = now();
-            task.sample_history(task.rate.max(0.0));
+            // HTTP 在填充未知文件大小之前归档。没有进度刻度时保留实时曲线。
+            if task.protocol == Protocol::Torrent {
+                task.sample_history(false);
+            }
         } else if let Some(status) = stop {
             task.status = status;
             task.message.clear();

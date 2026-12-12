@@ -103,6 +103,9 @@ pub(crate) struct Task {
     pub(crate) upload_rate_history: Vec<f64>,
     /// 历史最大上传速率。
     pub(crate) max_upload_rate: Option<f64>,
+    pub(crate) upload_rate: Option<f64>,
+    /// HTTP 运行时展示数据，暂停和启动时从已同步的文件区间恢复。
+    pub(crate) http_parts: crate::http::parts::Parts,
     /// 创建任务的客户端标识，用于隔离任务和调度。
     pub(crate) client_id: String,
     /// 解析后的任务目录，含重名包装目录。
@@ -150,6 +153,8 @@ impl Task {
             download_rate_history: Vec::new(),
             upload_rate_history: Vec::new(),
             max_upload_rate: None,
+            upload_rate: None,
+            http_parts: Default::default(),
             client_id: params.app_id.clone(),
             directory: PathBuf::new(),
             name,
@@ -232,6 +237,22 @@ impl Task {
         }
     }
 
+    pub(crate) fn restore_parts(&self) {
+        if self.protocol != Protocol::Http || !self.supports_range {
+            return;
+        }
+        let ranges = self
+            .files
+            .first()
+            .and_then(|f| f.segments.as_ref())
+            .into_iter()
+            .flatten()
+            .filter(|s| s.status == SegmentStatus::Downloaded)
+            .map(|s| s.start..s.end);
+        self.http_parts
+            .reset(self.total_size.unwrap_or_default(), ranges);
+    }
+
     /// 汇总已持久化的文件覆盖区间。临时写入量不计入重启后的进度。
     pub(crate) fn http_total_done(&self) -> u64 {
         self.files
@@ -240,43 +261,42 @@ impl Task {
             .unwrap_or_default()
     }
 
-    /// 按 0.1% 进度记录最近样本，完成时将每 20 槽聚合成 1 个归档点。
-    pub(crate) fn sample_history(&mut self, rate: f64) {
-        const REALTIME: usize = 1000;
-        const ARCHIVE: usize = 50;
+    /// 前 50 格按 2% 归档，后 50 格为最近的变更。两条曲线使用相同进度和采样时刻。
+    pub(crate) fn sample_history(&mut self, realtime: bool) {
         let completed = self.status == Status::Completed;
-        let end = if completed {
-            REALTIME
-        } else {
-            let Some(size) = self.total_size.filter(|&size| size > 0) else {
-                return;
-            };
-            ((u128::from(self.total_done.min(size)) * REALTIME as u128) / u128::from(size)) as usize
-        };
-        if end == 0 || (completed && self.download_rate_history.is_empty()) {
-            return;
-        }
-        let history = &mut self.download_rate_history;
-        history.resize(REALTIME + ARCHIVE, -1.0);
-        let previous = history[..end].iter().rposition(|&sample| sample >= 0.0);
-        let first = previous.map_or(0, |index| (index + 1).min(end - 1));
-        if !completed || first < end - 1 || history[end - 1] < 0.0 {
-            history[first..end].fill(rate);
-        }
-        history[end..REALTIME].fill(-1.0);
-        if completed {
-            for index in 0..ARCHIVE {
-                let width = REALTIME / ARCHIVE;
-                let (sum, count) = history[index * width..(index + 1) * width]
-                    .iter()
-                    .filter(|&&sample| sample >= 0.0)
-                    .fold((0.0, 0), |(sum, count), sample| (sum + sample, count + 1));
-                history[REALTIME + index] = if count == 0 {
-                    -1.0
-                } else {
-                    sum / f64::from(count)
-                };
+        let end = self
+            .total_size
+            .filter(|&size| size > 0)
+            .map(|size| (u128::from(self.total_done.min(size)) * 50 / u128::from(size)) as usize);
+        for (history, rate) in [
+            (&mut self.download_rate_history, Some(self.rate)),
+            (&mut self.upload_rate_history, self.upload_rate),
+        ] {
+            let Some(rate) = rate else { continue };
+            if history.is_empty() && (completed || (self.total_done == 0 && rate <= 0.0)) {
+                continue;
             }
+            history.resize(100, -1.0);
+            let (archive, recent) = history.split_at_mut(50);
+            if realtime && !completed {
+                recent.rotate_left(1);
+                recent[49] = rate.max(0.0);
+            }
+            let Some(end) = end else { continue };
+            // 已完成后追加文件会导致进度回退，保留实时窗口，清空超出新进度的归档。
+            archive[end..].fill(-1.0);
+            let start = archive[..end].iter().position(|&v| v < 0.0).unwrap_or(end);
+            let value = if completed {
+                recent
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|&v| v >= 0.0)
+                    .unwrap_or(rate)
+            } else {
+                rate
+            };
+            archive[start..end].fill(value);
         }
     }
 
@@ -342,6 +362,12 @@ impl Task {
             total_size: self.total_size,
             downloaded: self.total_done,
             download_rate: self.rate,
+            upload_rate: if self.status == Status::Downloading {
+                self.upload_rate
+            } else {
+                None
+            },
+            http_parts: self.http_parts.snapshot(),
             max_download_rate: self.max_rate,
             max_upload_rate: self.max_upload_rate,
             download_rate_history: self.download_rate_history.clone(),
@@ -354,4 +380,34 @@ impl Task {
             files,
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn history_aligns_both_series_and_truncates_after_selection_change() {
+    let mut task = Task::draft(
+        &TaskParams::default(),
+        Protocol::Torrent,
+        "id".into(),
+        "file".into(),
+    );
+    task.status = Status::Downloading;
+    task.total_size = Some(100);
+    task.total_done = 87;
+    task.rate = 120.0;
+    task.upload_rate = Some(10.0);
+    task.sample_history(true);
+    assert_eq!(&task.download_rate_history[42..44], &[120.0, -1.0]);
+    assert_eq!(task.upload_rate_history[99], 10.0);
+    task.status = Status::Completed;
+    task.total_done = 100;
+    task.sample_history(false);
+    assert_eq!(task.upload_rate_history[49], 10.0);
+    task.status = Status::Downloading;
+    task.total_size = Some(200);
+    task.rate = 60.0;
+    task.sample_history(true);
+    assert_eq!(&task.download_rate_history[24..26], &[120.0, -1.0]);
+    assert_eq!(&task.download_rate_history[98..], &[120.0, 60.0]);
+    assert_eq!(task.upload_rate_history[25], -1.0);
 }

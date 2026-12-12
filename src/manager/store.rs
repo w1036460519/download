@@ -111,6 +111,8 @@ impl TaskStore {
                 bt_file_progress: Vec::new(),
                 extents: TaskExtents::default(),
                 rate: -1.0,
+                upload_rate: None,
+                http_parts: Default::default(),
             };
             let mut file_rows = files.query([row_id])?;
             while let Some(file) = file_rows.next()? {
@@ -142,6 +144,21 @@ impl TaskStore {
                 }
                 task.extents = record;
             }
+            // 旧版前 1000 格为进度采样，最后 50 格为归档，不能直接截取前 100 格。
+            for history in [
+                &mut task.download_rate_history,
+                &mut task.upload_rate_history,
+            ] {
+                if history.len() == 1050 {
+                    let mut points = history.split_off(1000);
+                    let end = history.iter().rposition(|&v| v >= 0.0).map_or(0, |i| i + 1);
+                    let recent = &history[end.saturating_sub(50)..end];
+                    points.resize(100 - recent.len(), -1.0);
+                    points.extend_from_slice(recent);
+                    *history = points;
+                }
+            }
+            task.restore_parts();
             tasks.push(task);
         }
         Ok(tasks)
@@ -375,4 +392,57 @@ mod tests {
                 .is_empty()
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn paused_http_parts_survive_database_reopen() {
+    use crate::{http::Checkpoint, task::TaskParams};
+    let temp = tempfile::tempdir().unwrap();
+    let mb = 1024 * 1024;
+    let mut task = Task::draft(
+        &TaskParams::default(),
+        Protocol::Http,
+        "https://example.test/a".into(),
+        "a".into(),
+    );
+    task.status = Status::Paused;
+    task.supports_range = true;
+    task.total_size = Some(10 * mb);
+    task.files.push(TaskFile {
+        index: 0,
+        relative_path: "a".into(),
+        size: task.total_size,
+        selected: true,
+        segments: None,
+    });
+    let checkpoint = Checkpoint {
+        path: "a".into(),
+        url: task.task_id.clone(),
+        size: 10 * mb,
+        etag: b"\"a\"".to_vec(),
+        ranges: vec![0..mb, 3 * mb..6 * mb, 9 * mb..10 * mb],
+    };
+    task.http_parts.reset(10 * mb, []);
+    for range in &checkpoint.ranges {
+        task.http_parts.record(range.clone());
+    }
+    let bytes = |t: &Task| {
+        t.http_parts
+            .snapshot()
+            .iter()
+            .map(|p| p.downloaded)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(bytes(&task), [2 * mb, 2 * mb, mb]);
+    task.update_http_segments(Some(&checkpoint));
+    task.total_done = task.http_total_done();
+    task.restore_parts();
+    assert_eq!(bytes(&task), [2 * mb, 2 * mb, mb]);
+    TaskStore::open(temp.path()).unwrap().save(&task).unwrap();
+    let db = TaskStore::open(temp.path()).unwrap();
+    let loaded = db.load(None, Some(false), None).unwrap().remove(0);
+    assert_eq!(loaded.status, Status::Paused);
+    assert_eq!(bytes(&loaded), bytes(&task));
+    assert_eq!(loaded.total_done, 5 * mb);
 }

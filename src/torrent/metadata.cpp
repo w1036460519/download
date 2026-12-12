@@ -275,6 +275,7 @@ struct TorrentStatusView {
     int peers;
     int seeds;
     int download_rate;
+    int upload_rate;
 };
 
 int dw_bt_file_progress(void* torrent, std::uint64_t* bytes, std::size_t count) noexcept {
@@ -333,7 +334,7 @@ int dw_bt_poll(void* torrent, TorrentStatusView* result, void** metadata,
         }
         *result = {static_cast<std::uint64_t>(status.total_wanted_done),
                    static_cast<std::uint64_t>(status.total_wanted), stage,
-                   status.num_peers, status.num_seeds, status.download_payload_rate};
+                   status.num_peers, status.num_seeds, status.download_payload_rate, status.upload_payload_rate};
         return status.is_finished ? 2 : status.has_metadata ? 1 : 0;
     } catch (const std::exception& exception) {
         copy_error(error, capacity, exception.what());

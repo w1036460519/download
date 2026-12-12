@@ -101,6 +101,7 @@ impl Drop for Metadata {
 
 #[derive(Default)]
 pub(crate) struct LiveTorrent {
+    pub(crate) rates: Option<(f64, f64)>,
     pub(crate) file_progress: Option<Vec<u64>>,
     pub(crate) path_request: Option<TorrentPathRequest>,
     pub(crate) started: bool,
@@ -155,6 +156,7 @@ struct NativeStatus {
     peers: i32,
     seeds: i32,
     download_rate: i32,
+    upload_rate: i32,
 }
 
 impl NativeStatus {
@@ -407,6 +409,10 @@ impl TorrentDownload {
                 last_tracker_error = Some(code);
             }
 
+            live.lock().unwrap_or_else(|e| e.into_inner()).rates = Some((
+                f64::from(status.download_rate.max(0)),
+                f64::from(status.upload_rate.max(0)),
+            ));
             written.store(status.done, Ordering::Relaxed);
             if last_stage != Some(status.stage) || last_report.elapsed() >= Duration::from_secs(60)
             {
