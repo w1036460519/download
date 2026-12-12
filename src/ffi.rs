@@ -11,7 +11,7 @@ use std::{
 
 use crate::{
     logging,
-    manager::{Config, TaskResult, input},
+    manager::{Config, TaskResult},
     service::{ProgressCallback, Service, response::ApiResponse},
     task::{TaskFfi, TaskParams},
 };
@@ -80,8 +80,12 @@ pub unsafe extern "C" fn init(config: *const c_char) -> *mut c_char {
         let mut guard = SERVICE
             .write()
             .map_err(|_| (1, "下载服务锁异常".to_owned()))?;
-        if guard.is_some() {
-            return Err(input("下载器已初始化"));
+        if let Some(service) = guard.as_ref() {
+            // Flutter 热重启会重建 Dart isolate，原生服务和调度线程仍在运行。
+            // 先注销旧回调并丢弃未领取的批次，避免更新配置唤醒调度后推送到旧地址。
+            service.set_progress_callback(None);
+            tracing::info!("重复初始化，复用下载服务并更新配置");
+            return service.configure(config);
         }
         if let Some(directory) = config.documents_dir() {
             logging::open(directory);
@@ -338,8 +342,21 @@ mod tests {
 
             assert_eq!(read(add_task(params.as_ptr()))["code"], 0);
             let (id, address) = wakes.recv_timeout(Duration::from_secs(2)).unwrap();
-            set_progress_callback(None);
+            // 模拟热重启，旧批次失效，任务保留，新订阅仍能接收变更。
+            let mut updated: serde_json::Value = serde_json::from_slice(config.as_bytes()).unwrap();
+            updated["max_retries"] = 3.into();
+            let updated = CString::new(updated.to_string()).unwrap();
+            assert_eq!(read(init(updated.as_ptr()))["code"], 0);
             assert!(claim_task_event(id, address as *mut c_char).is_null());
+            assert_eq!(read(get_task(params.as_ptr()))["code"], 0);
+            set_progress_callback(Some(on_push));
+            assert_eq!(read(pause_task(params.as_ptr()))["code"], 0);
+            let (id, address) = wakes.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(
+                read(claim_task_event(id, address as *mut c_char))["data"][0]["status"],
+                1
+            );
+            set_progress_callback(None);
             assert_eq!(read(delete_task(params.as_ptr()))["code"], 0);
             assert_ne!(read(get_task(params.as_ptr()))["code"], 0);
             assert_eq!(read(list_tasks(ptr::null()))["code"], 0);

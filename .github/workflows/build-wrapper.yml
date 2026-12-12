@@ -166,6 +166,47 @@ jobs:
             cp "$archive" "$asset"
             assets+=("$asset")
           done
-          gh release create "$tag" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "$tag" --notes "Rust HTTP wrapper build for $GITHUB_SHA." --draft
-          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false
+          repo="$GITHUB_REPOSITORY"
+          ref="refs/tags/$tag"
+          previous=$(git ls-remote --refs origin "$ref" | cut -f1)
+          echo "发布 ${tag}，原标签 ${previous:-不存在}，当前提交 $GITHUB_SHA"
+
+          # 同时查找正式版和上次中断留下的草稿。查询失败时直接退出。
+          release_id=$(gh api --paginate "repos/$repo/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"$tag\") | .id")
+          if [[ -z "$release_id" ]]; then
+            gh release create "$tag" --repo "$repo" --target "$GITHUB_SHA" --title "$tag" --draft
+          elif [[ ! "$release_id" =~ ^[0-9]+$ ]]; then
+            echo "::error::$tag 对应多个 Release，请先检查重复草稿"
+            exit 1
+          fi
+
+          # 保留已有 Release，覆盖同名资产。失败后可重跑同一版本。
+          gh release upload "$tag" "${assets[@]}" --repo "$repo" --clobber
+
+          # --target 不会移动已有标签。仅当远端仍为刚才读到的提交时才允许更新。
+          if [[ "$previous" != "$GITHUB_SHA" ]]; then
+            git push --force-with-lease="$ref:$previous" origin "$GITHUB_SHA:$ref"
+          fi
+          gh release edit "$tag" --repo "$repo" --draft=false --prerelease=false \
+            --title "$tag" --notes "Rust wrapper build for $GITHUB_SHA."
+
+          # 与 App 一样读取正式 Release，逐个核对上传的压缩包。
+          published=$(gh api "repos/$repo/releases/tags/$tag")
+          actual=$(git ls-remote --refs origin "$ref" | cut -f1)
+          if [[ "$actual" != "$GITHUB_SHA" ]] || ! jq -e --arg sha "$GITHUB_SHA" \
+            '(.draft == false) and (.prerelease == false) and (.body | contains($sha))' <<< "$published" >/dev/null; then
+            echo "::error::$tag 发布状态或提交校验失败"
+            exit 1
+          fi
+          for asset in "${assets[@]}"; do
+            name=${asset##*/}
+            digest=$(sha256sum "$asset" | cut -d' ' -f1)
+            if ! jq -e --arg name "$name" --arg digest "sha256:$digest" \
+              'any(.assets[]; .name == $name and .state == "uploaded" and .digest == $digest)' \
+              <<< "$published" >/dev/null; then
+              echo "::error::$name 缺失或 SHA256 不一致"
+              exit 1
+            fi
+            echo "校验通过 $name $digest"
+          done
