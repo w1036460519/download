@@ -241,6 +241,8 @@ void* dw_bt_add(void* session, const char* source, bool magnet, const char* magn
             ec.clear();
         }
         params.save_path = directory;
+        // 相对任务保存目录，跨文件分片由 libtorrent 按需写入 .bt。
+        params.part_file_dir = ".bt";
         params.flags &= ~(lt::torrent_flags::auto_managed | lt::torrent_flags::paused);
         params.flags |= lt::torrent_flags::duplicate_is_error;
         if (magnet)

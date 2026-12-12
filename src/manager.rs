@@ -250,6 +250,10 @@ impl Manager {
                 continue;
             }
             let name = entry.file_name();
+            // 隐藏 libtorrent 分片目录，保留同名普通文件。
+            if kind.is_dir() && name == ".bt" {
+                continue;
+            }
             let full_path = entry.path();
             let size = if kind.is_dir() {
                 Some(0)
@@ -753,7 +757,11 @@ mod tests {
         }
 
         let manager = Manager::new(config).unwrap();
+        fs::create_dir(downloads.join(".bt")).unwrap();
+        fs::write(downloads.join(".bt.txt"), []).unwrap();
         let listing = manager.get_files(&downloads).unwrap();
+        assert!(!listing.iter().any(|file| file.name == ".bt"));
+        assert!(listing.iter().any(|file| file.name == ".bt.txt"));
         let active = listing.iter().find(|file| file.name == "same.bin").unwrap();
         assert_eq!(
             active.task_id.as_deref(),
