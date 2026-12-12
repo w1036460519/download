@@ -91,5 +91,4 @@ jobs:
         run: |
           set -euo pipefail
           tag="$(python scripts/torrent-release.py tag)"
-          gh release create "$tag" native-dist/*.tar.gz --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" --title "$tag" --notes "Prebuilt libtorrent, Boost and OpenSSL targets." --latest=false
+          bash scripts/publish-release.sh "$tag" native-dist/*.tar.gz
