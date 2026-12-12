@@ -13,6 +13,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include <libtorrent/error_code.hpp>
 #include <libtorrent/load_torrent.hpp>
 #include <libtorrent/magnet_uri.hpp>
 #include <libtorrent/torrent_info.hpp>
@@ -68,6 +69,10 @@ struct DownloadSession {
             if (const auto* event = lt::alert_cast<lt::tracker_error_alert>(alert)) {
                 // Tracker URL 可能包含私有凭据，只保留错误码，不记录地址。
                 const auto& error = event->error;
+                // 单个 Tracker 跳过通告或超时很常见，避免覆盖待上报的其他错误。
+                if (error == lt::errors::announce_skipped || error == lt::errors::timed_out) {
+                    continue;
+                }
                 tracker_failures[event->handle] = {
                     std::string(error.category().name()) + "/" + std::to_string(error.value()),
                     event->times_in_row,

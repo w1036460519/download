@@ -95,7 +95,7 @@ impl HttpEngine {
             .connect_timeout(Duration::from_secs(60))
             .read_timeout(Duration::from_secs(120))
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                tracing::info!(operation="http_redirect", hop=attempt.previous().len(),
+                tracing::debug!(operation="http_redirect", hop=attempt.previous().len(),
                     status=attempt.status().as_u16(), from=?attempt.previous().last(),
                     to=%attempt.url(), "HTTP 重定向");
                 if attempt.previous().len() >= 10
@@ -254,7 +254,7 @@ impl HttpEngine {
                 resumable=checkpoint.is_some(),ranges=checkpoint.as_ref().map_or(0,|c|c.ranges.len()),elapsed_ms,"HTTP 已暂停")
             }
             Err(DownloadError::Cancelled) => {
-                tracing::info!(operation="http_cancel",%url,elapsed_ms,"HTTP 传输取消")
+                tracing::debug!(operation="http_cancel",%url,elapsed_ms,"HTTP 传输取消")
             }
             Err(error) => {
                 tracing::error!(operation="http_transfer",%url,path=%path.display(),elapsed_ms,?error,"HTTP 传输失败")
@@ -420,7 +420,7 @@ impl HttpEngine {
                     let result = engine
                         .fetch_range(url.clone(), size, etag, &file, &mut remaining, &token)
                         .await;
-                    tracing::info!(operation="http_part",%url,
+                    tracing::debug!(operation="http_part",%url,
                         start = range.start,
                         written_end = remaining.start,
                         end = range.end,

@@ -326,7 +326,9 @@ impl TorrentDownload {
         mut archive: Option<&std::path::Path>,
     ) -> TaskResult<bool> {
         let mut last_stage = None;
-        let mut last_tracker_error = None;
+        // 按错误码分别限频，避免多个 Tracker 交替失败时刷屏。
+        let mut tracker_reports = std::collections::HashMap::<String, Instant>::new();
+        let report_interval = Duration::from_secs(300);
         let mut last_report = Instant::now();
         let mut last_sample = None;
         let mut previous_progress = Vec::new();
@@ -402,11 +404,10 @@ impl TorrentDownload {
             };
             if failures > 0 {
                 let code = read_string(tracker_code.as_ptr());
-                if last_tracker_error.as_ref() != Some(&code) || (failures as u32).is_power_of_two()
-                {
+                if tracker_reports.get(&code).is_none_or(|last| last.elapsed() >= report_interval) {
                     tracing::warn!(%code, failures, "BT Tracker 请求失败，任务 {}", task.task_id);
+                    tracker_reports.insert(code, Instant::now());
                 }
-                last_tracker_error = Some(code);
             }
 
             live.lock().unwrap_or_else(|e| e.into_inner()).rates = Some((
@@ -414,7 +415,7 @@ impl TorrentDownload {
                 f64::from(status.upload_rate.max(0)),
             ));
             written.store(status.done, Ordering::Relaxed);
-            if last_stage != Some(status.stage) || last_report.elapsed() >= Duration::from_secs(60)
+            if last_stage != Some(status.stage) || last_report.elapsed() >= report_interval
             {
                 tracing::info!(
                     stage = status.stage_name(),

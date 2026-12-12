@@ -769,8 +769,10 @@ impl Manager {
         self.store.save(&task).inspect_err(|error|{
             tracing::error!(operation="save_task",status=?task.status,?error,"任务写入 SQLite 失败，任务 {}",task.task_id);
         }).map_err(failed)?;
-        tracing::info!(status = ?task.status, total_done = task.total_done, total_size = ?task.total_size, "调度状态已保存，任务 {}", task.task_id);
         let key = task_key(&task);
+        if self.tasks.get(&key).is_none_or(|old| old.status != task.status) {
+            tracing::info!(status = ?task.status, total_done = task.total_done, total_size = ?task.total_size, "调度状态已保存，任务 {}", task.task_id);
+        }
         self.emit_task_change(&task, false);
         if task.status == Status::Completed {
             self.tasks.remove(&key);

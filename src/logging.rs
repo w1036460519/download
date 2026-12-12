@@ -22,6 +22,8 @@ pub(crate) const PREFIX: &str = "download_engine_";
 const SUFFIX: &str = "jsonl";
 /// 保留30天的日志。
 const RETENTION_DAYS: i64 = 30;
+// 每次清理优先保留最新日志，当天正在写入的文件不截断。
+const MAX_LOG_BYTES: u64 = 32 * 1024 * 1024;
 
 /// 服务初始化时创建日志会话，销毁时取出并释放。
 static LOG: Mutex<Option<LogSession>> = Mutex::new(None);
@@ -33,7 +35,7 @@ struct LogSession {
     _worker: WorkerGuard,
     /// 文件清理按日期计算，空白日期也计入保留期。
     retention: Retention,
-    /// 最近一次成功清理日志的日期。
+    /// 最近一次尝试清理日志的日期。
     cleaned_on: Option<NaiveDate>,
 }
 
@@ -46,6 +48,7 @@ impl Retention {
     /// 删除早于保留边界的日志，只处理前缀、日期和扩展名都匹配的普通文件。
     fn prune(&self, date: NaiveDate) -> io::Result<()> {
         let cutoff = date - Duration::days(RETENTION_DAYS - 1);
+        let mut files = Vec::new();
         for entry in fs::read_dir(&self.directory)? {
             let entry = entry?;
             if !entry.file_type()?.is_file() {
@@ -60,8 +63,16 @@ impl Retention {
                 .filter(|(_, extension)| *extension == SUFFIX)
                 .map(|(date, _)| date)
                 .and_then(|day| NaiveDate::parse_from_str(day, "%Y-%m-%d").ok());
-            if day.is_some_and(|day| day < cutoff) {
-                fs::remove_file(entry.path())?;
+            if let Some(day) = day {
+                files.push((day, entry.path(), entry.metadata()?.len()));
+            }
+        }
+        files.sort_unstable_by_key(|(day, ..)| std::cmp::Reverse(*day));
+        let mut bytes = 0u64;
+        for (day, path, size) in files {
+            bytes = bytes.saturating_add(size);
+            if day < cutoff || (day < date && bytes > MAX_LOG_BYTES) {
+                fs::remove_file(path)?;
             }
         }
         Ok(())
@@ -98,6 +109,7 @@ pub(crate) fn open(directory: &Path) {
                 .json()
                 .flatten_event(true)
                 .with_timer(LogTime)
+                .with_max_level(tracing::Level::INFO)
                 .with_target(false)
                 .with_file(true)
                 .with_line_number(true)
@@ -128,13 +140,11 @@ pub(crate) fn dispatch() -> Dispatch {
     let date = DateTime::<Utc>::from(SystemTime::now()).date_naive();
     let mut log = LOG.lock().unwrap_or_else(|error| error.into_inner());
     if let Some(log) = log.as_mut() {
-        // 每天首次清理时记录，失败后保留下次重试的机会。
+        // 清理失败也只报告一次，避免每轮调度都扫描目录并打印错误。
         if log.cleaned_on != Some(date) {
-            match log.retention.prune(date) {
-                Ok(()) => log.cleaned_on = Some(date),
-                Err(error) => {
-                    let _ = writeln!(io::stderr().lock(), "清理日志失败：{error}");
-                }
+            log.cleaned_on = Some(date);
+            if let Err(error) = log.retention.prune(date) {
+                let _ = writeln!(io::stderr().lock(), "清理日志失败：{error}");
             }
         }
         return log.dispatch.clone();
@@ -160,6 +170,28 @@ pub(crate) fn with_logging<T>(work: impl FnOnce() -> T) -> T {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_active_file_when_log_budget_is_exceeded() {
+        let temp = tempfile::tempdir().unwrap();
+        let retention = Retention {
+            directory: temp.path().to_owned(),
+        };
+        let today = temp.path().join(format!("{PREFIX}.2026-01-02.{SUFFIX}"));
+        let old = temp.path().join(format!("{PREFIX}.2026-01-01.{SUFFIX}"));
+        let other = temp.path().join("log_2026-01-01.txt");
+        fs::File::create(&today)
+            .unwrap()
+            .set_len(MAX_LOG_BYTES + 1)
+            .unwrap();
+        fs::write(&old, b"old").unwrap();
+        fs::write(&other, b"app").unwrap();
+        retention
+            .prune(NaiveDate::from_ymd_opt(2026, 1, 2).unwrap())
+            .unwrap();
+        assert!(today.exists() && other.exists());
+        assert!(!old.exists());
+    }
 
     #[test]
     fn prunes_files_older_than_thirty_calendar_days() {

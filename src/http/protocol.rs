@@ -65,10 +65,10 @@ impl HttpEngine {
         if let Some(tag) = etag {
             request = request.header(header::IF_RANGE, tag);
         }
-        tracing::info!(operation="http_send", %url, %range, if_range, "发起 HTTP GET");
+        tracing::debug!(operation="http_send", %url, %range, if_range, "发起 HTTP GET");
         let response = tokio::select! {
             _ = cancel.cancelled() => {
-                tracing::info!(operation="http_cancel", %url, %range, "等待响应头时取消");
+                tracing::debug!(operation="http_cancel", %url, %range, "等待响应头时取消");
                 return Err(DownloadError::Cancelled);
             },
             result = request.send() => result.inspect_err(|e| log_network_error(e,"send",&url,&range,started))?,
@@ -81,7 +81,7 @@ impl HttpEngine {
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("")
         };
-        tracing::info!(operation="http_response", %url, effective_url=%response.url(), %range,
+        tracing::debug!(operation="http_response", %url, effective_url=%response.url(), %range,
             status=response.status().as_u16(), version=?response.version(),
             elapsed_ms=started.elapsed().as_millis() as u64,
             content_range=field(header::CONTENT_RANGE), content_length=field(header::CONTENT_LENGTH),
