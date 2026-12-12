@@ -95,6 +95,9 @@ impl HttpEngine {
             .connect_timeout(Duration::from_secs(60))
             .read_timeout(Duration::from_secs(120))
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                tracing::info!(operation="http_redirect", hop=attempt.previous().len(),
+                    status=attempt.status().as_u16(), from=?attempt.previous().last(),
+                    to=%attempt.url(), "HTTP 重定向");
                 if attempt.previous().len() >= 10
                     || !matches!(attempt.url().scheme(), "http" | "https")
                 {
@@ -192,7 +195,18 @@ impl HttpEngine {
             _ = cancel.cancelled() => return Err(DownloadError::Cancelled),
             permit = self.requests.clone().acquire_owned() => permit.expect("引擎信号量未关闭"),
         };
-        let (metadata, response) = self.inspect(url, cancel).await?;
+        let started = Instant::now();
+        let (metadata, response) =
+            self.inspect(url.clone(), cancel)
+                .await
+                .inspect_err(|error| {
+                    if !matches!(error, DownloadError::Cancelled) {
+                        tracing::warn!(operation="http_probe", %url, %error,"HTTP 探测失败");
+                    }
+                })?;
+        tracing::info!(operation="http_probe", %url, file=%metadata.file_name, size=?metadata.size,
+            supports_range=metadata.supports_range, strong_etag=metadata.etag.is_some(),
+            elapsed_ms=started.elapsed().as_millis() as u64, "HTTP 探测成功");
         Ok(Prepared {
             metadata,
             response,
@@ -226,7 +240,27 @@ impl HttpEngine {
         cancel: CancellationToken,
         prepared: Prepared,
     ) -> Result<Outcome, DownloadError> {
-        match self.download_inner(job, &cancel, prepared).await {
+        let started = Instant::now();
+        let url = job.url.clone();
+        let path = job.path.clone();
+        let result = self.download_inner(job, &cancel, prepared).await;
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        match &result {
+            Ok(Outcome::Completed { bytes }) => {
+                tracing::info!(operation="http_complete",%url,path=%path.display(),bytes,elapsed_ms,"HTTP 文件已同步")
+            }
+            Ok(Outcome::Paused { checkpoint }) => {
+                tracing::info!(operation="http_pause",%url,path=%path.display(),
+                resumable=checkpoint.is_some(),ranges=checkpoint.as_ref().map_or(0,|c|c.ranges.len()),elapsed_ms,"HTTP 已暂停")
+            }
+            Err(DownloadError::Cancelled) => {
+                tracing::info!(operation="http_cancel",%url,elapsed_ms,"HTTP 传输取消")
+            }
+            Err(error) => {
+                tracing::error!(operation="http_transfer",%url,path=%path.display(),elapsed_ms,?error,"HTTP 传输失败")
+            }
+        }
+        match result {
             Err(DownloadError::Cancelled) => Ok(Outcome::Paused { checkpoint: None }),
             result => result,
         }
@@ -297,7 +331,9 @@ impl HttpEngine {
         } else {
             Ok(())
         };
-        sync_file(file).await?;
+        sync_file(file).await.inspect_err(|error|{
+            tracing::error!(operation="http_sync",path=%path.display(),offset,?error,"顺序下载同步文件失败");
+        })?;
         match result {
             Err(DownloadError::Cancelled) if expected != Some(offset) => {
                 Ok(Outcome::Paused { checkpoint: None })
@@ -345,6 +381,10 @@ impl HttpEngine {
                 checkpoint: checkpoint.filter(|_| !completed.is_empty()).cloned(),
             }));
         }
+        if job.checkpoint.is_some() && completed.is_empty() {
+            tracing::warn!(operation="http_checkpoint",url=%job.url,path=%job.path.display(),
+                metadata_matches=checkpoint.is_some(), "断点或本地文件校验未通过，将重新下载");
+        }
         let file = open_file(job.path.clone(), completed.is_empty()).await?;
         if let Some(parts) = &self.parts {
             parts.reset(size, completed.iter().cloned());
@@ -378,9 +418,9 @@ impl HttpEngine {
                         Err(error) => return (range.start..remaining.start, Err(error)),
                     };
                     let result = engine
-                        .fetch_range(url, size, etag, &file, &mut remaining, &token)
+                        .fetch_range(url.clone(), size, etag, &file, &mut remaining, &token)
                         .await;
-                    tracing::debug!(
+                    tracing::info!(operation="http_part",%url,
                         start = range.start,
                         written_end = remaining.start,
                         end = range.end,
@@ -419,7 +459,9 @@ impl HttpEngine {
                 }
             }
         }
-        sync_file(file).await?;
+        sync_file(file).await.inspect_err(|error|{
+            tracing::error!(operation="http_sync",path=%job.path.display(),url=%job.url,?error,"分片下载同步文件失败");
+        })?;
         if let Some(error) = failure {
             return Err(error);
         }
@@ -470,17 +512,20 @@ impl HttpEngine {
                         response.status(),
                         StatusCode::OK | StatusCode::RANGE_NOT_SATISFIABLE
                     ) {
+                        tracing::warn!(operation="http_range_fallback",%url,?range,status=response.status().as_u16(),"服务端未按区间返回数据");
                         return Ok(false);
                     }
                     if response.status() != StatusCode::PARTIAL_CONTENT {
                         return Err(DownloadError::HttpStatus(response.status()));
                     }
-                    if content_range(&response) != Some((range, size))
+                    if content_range(&response) != Some((range.clone(), size))
                         || response
                             .headers()
                             .get(header::ETAG)
                             .is_some_and(|v| *v != etag)
                     {
+                        tracing::warn!(operation="http_range_invalid",%url,?range,size,
+                            received=?content_range(&response),expected_etag=?etag,received_etag=?response.headers().get(header::ETAG),"分片范围或资源版本变化");
                         return Ok(false);
                     }
                     self.copy_body(response, file, offset, Some(end), cancel)
@@ -510,25 +555,36 @@ impl HttpEngine {
         end: Option<u64>,
         cancel: &CancellationToken,
     ) -> Result<(), DownloadError> {
+        let started = Instant::now();
+        let first = *offset;
         while end != Some(*offset) {
             let chunk = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(DownloadError::Cancelled),
-                chunk = response.chunk() => chunk?,
+                chunk = response.chunk() => chunk.inspect_err(|e| {
+                    let range = format!("start={first}, offset={offset}, end_exclusive={end:?}");
+                    protocol::log_network_error(e,"body",response.url(),&range,started);
+                })?,
             };
             let Some(chunk) = chunk else {
                 return if end.is_none() {
                     Ok(())
                 } else {
+                    tracing::error!(operation="http_body_short",url=%response.url(),first,offset=*offset,?end,"下载正文提前结束");
                     Err(DownloadError::InvalidResponse("下载正文提前结束"))
                 };
             };
             let next = offset
                 .checked_add(chunk.len() as u64)
                 .filter(|n| end.is_none_or(|limit| *n <= limit))
-                .ok_or(DownloadError::InvalidResponse("下载正文超出指定区间"))?;
+                .ok_or_else(||{
+                    tracing::error!(operation="http_body_overflow",url=%response.url(),offset=*offset,bytes=chunk.len(),?end,"正文超出区间");
+                    DownloadError::InvalidResponse("下载正文超出指定区间")
+                })?;
             let size = chunk.len();
-            write_at(file, *offset, chunk).await?;
+            write_at(file, *offset, chunk).await.inspect_err(|error|{
+                tracing::error!(operation="http_write",url=%response.url(),offset=*offset,size,?end,?error,"分片写盘失败");
+            })?;
             if let Some(parts) = &self.parts {
                 parts.record(*offset..next);
             }

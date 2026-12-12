@@ -14,14 +14,18 @@ pub(super) type SharedFile = Arc<Mutex<File>>;
 
 /// 在阻塞线程打开或创建目标文件，按需清空已有内容。
 pub(super) async fn open_file(path: PathBuf, truncate: bool) -> Result<SharedFile, DownloadError> {
+    let target = path.clone();
     let file = tokio::task::spawn_blocking(move || {
         OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(truncate)
-            .open(path)
+            .open(target)
     })
-    .await??;
+    .await?.inspect_err(|error|{
+        tracing::error!(operation="http_open",path=%path.display(),truncate,?error,"打开下载文件失败");
+    })?;
+    tracing::info!(operation="http_open",path=%path.display(),truncate,"打开下载文件");
     Ok(Arc::new(Mutex::new(file)))
 }
 

@@ -38,16 +38,26 @@ fn run_response<T: serde::Serialize>(
     audit_success: bool,
     call: impl FnOnce() -> TaskResult<ApiResponse<T>>,
 ) -> *mut c_char {
+    let started = std::time::Instant::now();
     let response = match catch_unwind(AssertUnwindSafe(|| logging::with_logging(call))) {
         Ok(Ok(response)) => response,
         Ok(Err(error)) => Err(error).into(),
-        Err(_) => Err((1, "下载器内部异常".into())).into(),
+        Err(payload) => {
+            let reason = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied())
+                .unwrap_or("未知 panic");
+            logging::with_logging(|| tracing::error!(operation, reason, "FFI 调用异常"));
+            Err((1, "下载器内部异常".into())).into()
+        }
     };
     logging::with_logging(|| {
+        let elapsed_ms = started.elapsed().as_millis() as u64;
         if let Some((code, message)) = response.error() {
-            tracing::warn!(operation, code, %message);
+            tracing::warn!(operation, code, elapsed_ms,%message);
         } else if audit_success {
-            tracing::info!(operation, code = 0_u8);
+            tracing::info!(operation, elapsed_ms, code = 0_u8);
         }
     });
     types::encode(response).into_raw()

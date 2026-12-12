@@ -361,6 +361,7 @@ impl Task {
             status: self.status.code(),
             total_size: self.total_size,
             downloaded: self.total_done,
+            last_error: self.message.clone(),
             download_rate: self.rate,
             upload_rate: if self.status == Status::Downloading {
                 self.upload_rate

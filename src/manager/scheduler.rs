@@ -206,6 +206,8 @@ impl Manager {
         });
         for (_, key) in queued {
             let task = self.tasks[&key].clone();
+            tracing::info!(operation="schedule_start", protocol=?task.protocol, running=self.running.len(),
+                stopping=self.stopping.len(), downloaded=task.total_done, "开始调度，任务 {}", task.task_id);
             let result = match task.protocol {
                 Protocol::Http => self.start_http(runtime, task),
                 Protocol::Torrent => self.start_torrent(runtime, task),
@@ -255,7 +257,7 @@ impl Manager {
                         Err(DownloadError::Cancelled) => FinishedRun::Http(Ok(Outcome::Paused {
                             checkpoint: request.checkpoint,
                         })),
-                        Err(error) => FinishedRun::Failed(error.to_string()),
+                        Err(error) => FinishedRun::Failed(error.diagnostic()),
                     }
                 }
                 .with_subscriber(crate::logging::dispatch()),
@@ -448,9 +450,17 @@ impl Manager {
             .collect();
         for (key, request) in requests {
             let task = self.tasks[&key].clone();
-            let _ = request
-                .reply
-                .send(self.prepare_transfer(task, request.metadata));
+            let result = self.prepare_transfer(task, request.metadata);
+            if let Err((_, reason)) = &result {
+                tracing::error!(operation="http_reserve", %reason, "确认下载路径失败，任务 {}",key.2);
+            }
+            if request.reply.send(result).is_err() {
+                tracing::warn!(
+                    operation = "http_reserve",
+                    "路径确认时下载作业已退出，任务 {}",
+                    key.2
+                );
+            }
         }
     }
 
@@ -676,7 +686,7 @@ impl Manager {
                     Err(error) => {
                         // 失败时文件可能已被重写，不能继续使用旧断点。
                         task.status = Status::Error;
-                        task.message = error.to_string();
+                        task.message = error.diagnostic();
                         tracing::warn!(%error, "HTTP 下载失败，任务 {}", task.task_id);
                         task.update_http_segments(None);
                     }
@@ -756,7 +766,9 @@ impl Manager {
     /// 先持久化再发布，完成的任务从调度内存中移除。
     fn commit_run(&mut self, mut task: Task) -> TaskResult<()> {
         task.modified_at = now().max(task.modified_at.saturating_add(1));
-        self.store.save(&task).map_err(failed)?;
+        self.store.save(&task).inspect_err(|error|{
+            tracing::error!(operation="save_task",status=?task.status,?error,"任务写入 SQLite 失败，任务 {}",task.task_id);
+        }).map_err(failed)?;
         tracing::info!(status = ?task.status, total_done = task.total_done, total_size = ?task.total_size, "调度状态已保存，任务 {}", task.task_id);
         let key = task_key(&task);
         self.emit_task_change(&task, false);

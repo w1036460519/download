@@ -42,6 +42,8 @@ pub(crate) struct TaskFfi {
     pub status: u8,
     pub total_size: Option<u64>,
     pub downloaded: u64,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub last_error: String,
     pub download_rate: f64,
     pub upload_rate: Option<f64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]

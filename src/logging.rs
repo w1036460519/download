@@ -14,7 +14,7 @@ use tracing_appender::{
     non_blocking::WorkerGuard,
     rolling::{RollingFileAppender, Rotation},
 };
-use tracing_subscriber::fmt::{format::Writer, time::FormatTime};
+use tracing_subscriber::fmt::{format::Writer, time::FormatTime, writer::MakeWriterExt};
 
 /// 日志文件名前缀。
 pub(crate) const PREFIX: &str = "download_engine_";
@@ -99,7 +99,10 @@ pub(crate) fn open(directory: &Path) {
                 .flatten_event(true)
                 .with_timer(LogTime)
                 .with_target(false)
-                .with_writer(writer)
+                .with_file(true)
+                .with_line_number(true)
+                // 文件异步写入，同时将同一条 JSON 日志输出到原生控制台。
+                .with_writer(writer.and(io::stderr))
                 .finish();
             *LOG.lock().unwrap_or_else(|error| error.into_inner()) = Some(LogSession {
                 dispatch: Dispatch::new(subscriber),

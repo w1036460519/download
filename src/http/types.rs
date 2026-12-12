@@ -28,6 +28,19 @@ impl std::fmt::Display for DownloadError {
         }
     }
 }
+impl DownloadError {
+    /// 仅用于任务诊断和日志，保留底层连接、证书或读写失败原因。
+    pub(crate) fn diagnostic(&self) -> String {
+        match self {
+            Self::Network(error) => format!(
+                "HTTP 请求失败: {}",
+                super::protocol::network_causes(error).join(" -> ")
+            ),
+            _ => self.to_string(),
+        }
+    }
+}
+
 impl std::error::Error for DownloadError {}
 impl From<reqwest::Error> for DownloadError {
     /// 把请求或读取响应时的错误转换为下载网络错误。

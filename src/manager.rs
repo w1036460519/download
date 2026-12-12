@@ -141,6 +141,9 @@ impl Manager {
         tracing::info!(
             unfinished = tasks.len(),
             requeued,
+            network_type = config.network_type,
+            allow_mobile_data = config.allow_mobile_data,
+            max_retries = config.max_retries,
             max_downloads = config.max_concurrent_downloads,
             bytes_per_second = config.dl_rate_limit,
             "任务管理器已加载未完成任务"
@@ -178,6 +181,9 @@ impl Manager {
         self.engine.set_rate(config.dl_rate_limit);
         self.torrent.set_rate(config.dl_rate_limit);
         tracing::info!(
+            network_type = config.network_type,
+            allow_mobile_data = config.allow_mobile_data,
+            max_retries = config.max_retries,
             max_downloads = config.max_concurrent_downloads,
             bytes_per_second = config.dl_rate_limit,
             "下载限制已应用"

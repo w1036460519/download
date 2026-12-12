@@ -423,6 +423,7 @@ impl TorrentDownload {
                     downloaded = status.done,
                     total = status.wanted,
                     bytes_per_second = status.download_rate,
+                    upload_bytes_per_second = status.upload_rate,
                     "BT 状态，任务 {}",
                     task.task_id
                 );

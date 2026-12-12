@@ -1,6 +1,6 @@
 //! HTTP 请求、Range 探测和响应头校验。
 
-use std::ops::Range;
+use std::{error::Error, ops::Range, time::Instant};
 
 use reqwest::{
     Response, StatusCode, Url,
@@ -8,6 +8,33 @@ use reqwest::{
 };
 
 use super::{CancellationToken, DownloadError, HttpEngine, Metadata};
+
+/// reqwest 的 Display 只包含外层错误，沿 source 保留 DNS、TLS 和操作系统错误。
+pub(super) fn network_causes(error: &reqwest::Error) -> Vec<String> {
+    let mut chain = vec![error.to_string()];
+    let mut cause = error.source();
+    while let Some(inner) = cause {
+        chain.push(inner.to_string());
+        cause = inner.source();
+    }
+    chain
+}
+
+pub(super) fn log_network_error(
+    error: &reqwest::Error,
+    stage: &str,
+    url: &Url,
+    range: &str,
+    started: Instant,
+) {
+    let chain = network_causes(error);
+    tracing::error!(operation="http_network", stage, %url, range,
+        elapsed_ms=started.elapsed().as_millis() as u64,
+        is_connect=error.is_connect(), is_timeout=error.is_timeout(),
+        is_request=error.is_request(), is_redirect=error.is_redirect(), is_body=error.is_body(),
+        root_cause=chain.last().map(String::as_str).unwrap_or_default(),
+        error_chain=%chain.join(" -> "), detail=?error, "HTTP 网络异常");
+}
 
 impl HttpEngine {
     /// 发送可取消的 GET 请求，按需携带 Range 和 If-Range 请求头。
@@ -21,24 +48,47 @@ impl HttpEngine {
         if !matches!(url.scheme(), "http" | "https") {
             return Err(DownloadError::InvalidResponse("仅支持 HTTP 和 HTTPS"));
         }
+        let started = Instant::now();
         let mut request = self
             .client
-            .get(url)
+            .get(url.clone())
             .header(header::ACCEPT_ENCODING, "identity");
-        if let Some(range) = range {
-            request = request.header(
-                header::RANGE,
-                format!("bytes={}-{}", range.start, range.end - 1),
-            );
-        }
+        let range = match range {
+            Some(r) => {
+                let value = format!("bytes={}-{}", r.start, r.end - 1);
+                request = request.header(header::RANGE, &value);
+                value
+            }
+            None => "full".to_owned(),
+        };
+        let if_range = etag.is_some();
         if let Some(tag) = etag {
             request = request.header(header::IF_RANGE, tag);
         }
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Err(DownloadError::Cancelled),
-            response = request.send() => Ok(response?),
-        }
+        tracing::info!(operation="http_send", %url, %range, if_range, "发起 HTTP GET");
+        let response = tokio::select! {
+            _ = cancel.cancelled() => {
+                tracing::info!(operation="http_cancel", %url, %range, "等待响应头时取消");
+                return Err(DownloadError::Cancelled);
+            },
+            result = request.send() => result.inspect_err(|e| log_network_error(e,"send",&url,&range,started))?,
+        };
+        // 只记录下载决策依赖的响应头，避免输出 Cookie 等无关凭据。
+        let headers = response.headers();
+        let field = |name| {
+            headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+        };
+        tracing::info!(operation="http_response", %url, effective_url=%response.url(), %range,
+            status=response.status().as_u16(), version=?response.version(),
+            elapsed_ms=started.elapsed().as_millis() as u64,
+            content_range=field(header::CONTENT_RANGE), content_length=field(header::CONTENT_LENGTH),
+            encoding=field(header::CONTENT_ENCODING), accept_ranges=field(header::ACCEPT_RANGES),
+            etag=field(header::ETAG), disposition=field(header::CONTENT_DISPOSITION),
+            content_type=field(header::CONTENT_TYPE), "收到 HTTP 响应头");
+        Ok(response)
     }
 
     /// 创建可入队的 HTTP 任务。添加时即使离线也可成功。
@@ -127,6 +177,7 @@ impl HttpEngine {
                 Some(response),
             ));
         }
+        tracing::warn!(operation="http_probe_fallback", %url, %status, "Range 探测响应不可用，改用普通 GET");
         drop(response);
         let response = self.send(url, None, None, cancel).await?;
         if response.status() != StatusCode::OK {
