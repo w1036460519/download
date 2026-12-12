@@ -101,6 +101,12 @@ fn main() {
     link_static(&torrent, &["torrent-rasterbar", "libtorrent-rasterbar"]);
     link_static(&deps, &["ssl", "libssl"]);
     link_static(&deps, &["crypto", "libcrypto"]);
+    if target.contains("android") {
+        // NDK 的 libc++_static 不包含异常处理和 RTTI，需同时链接 libc++abi。
+        println!("cargo:rustc-link-lib=static:-bundle=c++abi");
+        // 不允许把缺少强符号的动态库发布给 App。
+        println!("cargo:rustc-link-arg-cdylib=-Wl,-z,defs");
+    }
     if target.contains("apple") {
         for framework in ["CoreFoundation", "SystemConfiguration"] {
             println!("cargo:rustc-link-lib=framework={framework}");
