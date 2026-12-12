@@ -242,18 +242,10 @@ impl TorrentDownload {
             .magnet_url
             .as_deref()
             .and_then(|url| CString::new(url).ok());
-        // 磁力探测从起点隔离写盘，直到取得元数据和最终目录。
-        let scratch = if magnet {
-            Some(tempfile::tempdir().map_err(failed)?)
-        } else {
-            None
-        };
-        let root = scratch
-            .as_ref()
-            .map_or(task.directory.as_path(), |dir| dir.path());
-        // 下载路径已记录在数据库，直到真正启动作业才建立目录。
+        // 磁力任务先使用配置的保存路径，元数据到达后再确认是否需要包装目录。
+        let root = task.directory.as_path();
         fs::create_dir_all(root).map_err(failed)?;
-        if !magnet && task.wrapped && !fs::symlink_metadata(root).map_err(failed)?.is_dir() {
+        if task.wrapped && !fs::symlink_metadata(root).map_err(failed)?.is_dir() {
             return Err(failed("BT 包装目录已被替换"));
         }
         let directory = CString::new(
@@ -386,8 +378,13 @@ impl TorrentDownload {
                     _ = cancel.cancelled() => return Ok(false),
                     result = confirmed => result.map_err(failed)??,
                 };
+                if planned.directory != task.directory
+                    && !Self::reset_save_path(&planned, cancel, active).await?
+                {
+                    return Ok(false);
+                }
                 *task = planned;
-                if !Self::activate_download(task, cancel, live, active).await? {
+                if !Self::activate_download(task, cancel, live, active)? {
                     return Ok(false);
                 }
                 archive = None;
@@ -404,7 +401,10 @@ impl TorrentDownload {
             };
             if failures > 0 {
                 let code = read_string(tracker_code.as_ptr());
-                if tracker_reports.get(&code).is_none_or(|last| last.elapsed() >= report_interval) {
+                if tracker_reports
+                    .get(&code)
+                    .is_none_or(|last| last.elapsed() >= report_interval)
+                {
                     tracing::warn!(%code, failures, "BT Tracker 请求失败，任务 {}", task.task_id);
                     tracker_reports.insert(code, Instant::now());
                 }
@@ -415,8 +415,7 @@ impl TorrentDownload {
                 f64::from(status.upload_rate.max(0)),
             ));
             written.store(status.done, Ordering::Relaxed);
-            if last_stage != Some(status.stage) || last_report.elapsed() >= report_interval
-            {
+            if last_stage != Some(status.stage) || last_report.elapsed() >= report_interval {
                 tracing::info!(
                     stage = status.stage_name(),
                     peers = status.peers,
@@ -462,11 +461,10 @@ impl TorrentDownload {
         }
     }
 
-    /// 在收到成功的存储通知前，保持当前句柄只能获取元数据。
-    async fn activate_download(
+    /// 仅在重名时变更路径，等待 libtorrent 确认后再允许正文下载。
+    async fn reset_save_path(
         task: &TorrentPlan,
         cancel: &CancellationToken,
-        live: &Mutex<LiveTorrent>,
         active: &mut ActiveTorrent,
     ) -> TaskResult<bool> {
         if cancel.is_cancelled() {
@@ -515,6 +513,16 @@ impl TorrentDownload {
                 _ = tokio::time::sleep(Duration::from_millis(50)) => {}
             }
         }
+        Ok(true)
+    }
+
+    fn activate_download(
+        task: &TorrentPlan,
+        cancel: &CancellationToken,
+        live: &Mutex<LiveTorrent>,
+        active: &mut ActiveTorrent,
+    ) -> TaskResult<bool> {
+        let mut error = [0; 512];
         let mut activation = live.lock().unwrap_or_else(|error| error.into_inner());
         if cancel.is_cancelled() {
             return Ok(false);
@@ -533,7 +541,7 @@ impl TorrentDownload {
             return Err(native_failure(&error));
         }
         activation.started = true;
-        tracing::info!("BT 下载路径切换成功，已放行正文，任务 {}", task.task_id);
+        tracing::info!("BT 下载路径已确认，已放行正文，任务 {}", task.task_id);
         Ok(true)
     }
 }

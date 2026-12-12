@@ -281,10 +281,18 @@ fn check_torrent_storage(collision: bool) {
 
 #[test]
 fn magnet_downloads_after_metadata_even_if_archive_fails() {
+    // 两个场景复用同一 infohash，顺序运行本地 Peer。
+    download_magnet(true);
+    download_magnet(false);
+}
+
+fn download_magnet(conflict: bool) {
     let temp = tempfile::tempdir().unwrap();
     let directory = temp.path().join("download");
     fs::create_dir(&directory).unwrap();
-    fs::write(directory.join("payload.bin"), b"existing").unwrap();
+    if conflict {
+        fs::write(directory.join("payload.bin"), b"existing").unwrap();
+    }
 
     let mut info = b"d6:lengthi5e4:name11:payload.bin12:piece lengthi16384e6:pieces20:".to_vec();
     info.extend_from_slice(&[
@@ -417,13 +425,16 @@ fn magnet_downloads_after_metadata_even_if_archive_fails() {
     };
     service.add_task(params.clone()).unwrap();
     let completed = wait_status(&service, &params, Status::Completed);
-    let path = directory.join("payload (1)/payload.bin");
+    let path = directory.join(if conflict {
+        "payload (1)/payload.bin"
+    } else {
+        "payload.bin"
+    });
     assert_eq!(completed.files[0].full_path.as_ref(), Some(&path));
     assert_eq!(fs::read(&path).unwrap(), b"hello");
-    assert_eq!(
-        fs::read(directory.join("payload.bin")).unwrap(),
-        b"existing"
-    );
+    if conflict {
+        assert_eq!(fs::read(directory.join("payload.bin")).unwrap(), b"existing");
+    }
     assert!(completed.torrent_path.is_none());
     web_server.join().unwrap();
     server.join().unwrap();

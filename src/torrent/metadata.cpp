@@ -378,7 +378,8 @@ int dw_bt_move(void* session, void* torrent, const char* path,
         const auto& handle = *static_cast<lt::torrent_handle*>(torrent);
         const std::lock_guard<std::mutex> guard(owner.alerts_mutex);
         owner.moves.emplace(handle, DownloadSession::StorageMove{});
-        handle.move_storage(path, lt::move_flags_t::fail_if_exist);
+        // 原目录可能已有用户文件，只重设保存路径并检查新目录，不能移动原文件。
+        handle.move_storage(path, lt::move_flags_t::reset_save_path);
         return 0;
     } catch (const std::exception& exception) {
         copy_error(error, capacity, exception.what());
