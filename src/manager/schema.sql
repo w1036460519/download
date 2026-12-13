@@ -6,7 +6,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     magnet_url TEXT,
     torrent_path TEXT,
     name TEXT NOT NULL,
-    sandbox_save_path TEXT NOT NULL,
+    save_path TEXT NOT NULL,
     wrapper_path TEXT,
     status TEXT NOT NULL,
     total_size INTEGER,

@@ -22,7 +22,7 @@ static SERVICE: RwLock<Option<Service>> = RwLock::new(None);
 /// 新接口有独立的版本探测，加载后先检查布局再调用同名方法。
 #[unsafe(no_mangle)]
 pub extern "C" fn download_abi_version() -> u32 {
-    7
+    8
 }
 
 fn run<T: serde::Serialize>(
@@ -258,15 +258,14 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let config = CString::new(
             serde_json::json!({
-                "client_id": "test", "default_save_key": "document",
-                "save_path_map": { "document": temp.path() }, "dl_rate_limit": 0,
+                "client_id": "test", "document_path": temp.path(), "dl_rate_limit": 0,
                 "max_concurrent_downloads": 5, "max_retries": 2, "network_type": 2,
                 "allow_mobile_data": false
             })
             .to_string(),
         )
         .unwrap();
-        let params = c"{\"app_id\":\"test\",\"task_id\":\"https://example.invalid/file\",\"protocol\":\"http\"}";
+        let params = CString::new(serde_json::json!({"app_id":"test","task_id":"https://example.invalid/file","protocol":"http","save_path":temp.path().join("download")}).to_string()).unwrap();
         let read = |result: *mut c_char| {
             let parsed = serde_json::from_slice::<serde_json::Value>(
                 unsafe { CStr::from_ptr(result) }.to_bytes(),

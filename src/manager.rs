@@ -31,12 +31,11 @@ pub(crate) fn failed(error: impl std::fmt::Display) -> (u8, String) {
     (5, error.to_string())
 }
 
-/// Rust 服务运行配置，目录映射的 document 指向 Documents 本身。
+/// Rust 服务运行配置，document_path 只用于应用数据和种子归档。
 #[derive(Clone, serde::Deserialize)]
 pub(crate) struct Config {
     pub client_id: String,
-    pub save_path_map: HashMap<String, PathBuf>,
-    pub default_save_key: String,
+    pub document_path: PathBuf,
     /// 最大同时下载数
     pub max_concurrent_downloads: usize,
     pub dl_rate_limit: u64,
@@ -46,25 +45,10 @@ pub(crate) struct Config {
 }
 
 impl Config {
-    /// document 追加 download，手选目录直接使用 App 映射值。
-    fn resolve(&self, key: &str) -> Option<PathBuf> {
-        let path = self
-            .save_path_map
-            .get(key)
-            .filter(|path| path.is_absolute())?;
-        Some(if key == "document" {
-            path.join("download")
-        } else {
-            path.clone()
-        })
-    }
-
-    /// 解析种子副本所在的 Documents。
     pub(crate) fn documents_dir(&self) -> Option<&Path> {
-        self.save_path_map
-            .get("document")
-            .map(PathBuf::as_path)
-            .filter(|path| path.is_absolute())
+        self.document_path
+            .is_absolute()
+            .then_some(self.document_path.as_path())
     }
 
     fn work_dir(&self) -> TaskResult<PathBuf> {
@@ -78,9 +62,6 @@ impl Config {
         self.work_dir()?;
         if self.client_id.is_empty() || self.network_type > 2 {
             return Err(input("App 标识或网络类型无效"));
-        }
-        if self.resolve(&self.default_save_key).is_none() {
-            return Err(input("默认下载目录未配置或映射无效"));
         }
         Ok(())
     }
@@ -115,10 +96,12 @@ impl Manager {
         fs::create_dir_all(&db_directory).map_err(failed)?;
         fs::create_dir_all(work_dir.join("logs")).map_err(failed)?;
         let mut store = TaskStore::open(&db_directory).map_err(failed)?;
+        store
+            .prepare_paths(&config.document_path, cfg!(target_os = "ios"))
+            .map_err(failed)?;
         let mut tasks = HashMap::new();
         let mut requeued = 0;
         for mut task in store.load(None, Some(false), None).map_err(failed)? {
-            task.resolve(&config);
             if task.status == Status::Deleting {
                 // 上次可能只删除了部分文件，不在启动时自动删除同名新文件。
                 task.status = Status::Error;
@@ -199,9 +182,8 @@ impl Manager {
             .values()
             .map(|task| task.snapshot(false, false, &self.config))
             .collect();
-        for mut task in self.store.load(None, Some(true), None).map_err(failed)? {
+        for task in self.store.load(None, Some(true), None).map_err(failed)? {
             if !self.tasks.contains_key(&task_key(&task)) {
-                task.resolve(&self.config);
                 tasks.push(task.snapshot(false, false, &self.config));
             }
         }
@@ -489,17 +471,18 @@ impl Manager {
             .load(Some(&key.0), None, Some((protocol, &key.2)))
             .map_err(failed)?
             .into_iter()
-            .next()
-            .map(|mut task| {
-                task.resolve(&self.config);
-                task
-            });
+            .next();
         Ok(task)
     }
 
     /// 添加新任务或更新同一任务的文件选择。保存成功后才注册和发布。
     pub fn add_task(&mut self, params: TaskParams) -> TaskResult<()> {
         let protocol = self.protocol(&params)?;
+        let directory = params
+            .save_path
+            .as_ref()
+            .filter(|path| path.is_absolute())
+            .ok_or_else(|| input("添加任务必须指定绝对下载目录"))?;
         let (mut parsed, seed) = match protocol {
             Protocol::Torrent => TorrentEngine::parse_source(&params)?,
             Protocol::Http => (HttpEngine::draft_task(&params).map_err(failed)?, None),
@@ -584,15 +567,10 @@ impl Manager {
             return Ok(());
         }
 
-        let sandbox_save_path = self.config.default_save_key.clone();
-        let directory = self
-            .config
-            .resolve(&sandbox_save_path)
-            .ok_or_else(|| input("下载目录未配置或路径映射不存在"))?;
         let mut task = parsed;
         let id = task_key(&task);
-        task.sandbox_save_path = sandbox_save_path;
-        task.directory = directory;
+        task.save_path = directory.clone();
+        task.directory = directory.clone();
         if protocol == Protocol::Torrent
             && let Some(selection) = params.file_selection.as_deref()
         {
@@ -721,8 +699,7 @@ mod tests {
         fs::write(downloads.join("finished.bin"), [0; 5]).unwrap();
         let config = Config {
             client_id: "fixture".into(),
-            save_path_map: HashMap::from([("document".into(), temp.path().to_path_buf())]),
-            default_save_key: "document".into(),
+            document_path: temp.path().to_path_buf(),
             max_concurrent_downloads: 5,
             dl_rate_limit: 0,
             max_retries: 2,
@@ -743,7 +720,7 @@ mod tests {
                 })
                 .unwrap();
                 task.status = status;
-                task.sandbox_save_path = "document".into();
+                task.save_path = temp.path().join("download");
                 task.total_size = Some(100);
                 task.files.push(TaskFile {
                     index: 0,
@@ -785,12 +762,47 @@ mod tests {
     }
 
     #[test]
+    fn task_save_path_is_required_and_survives_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = Config {
+            client_id: "fixture".into(),
+            document_path: temp.path().to_owned(),
+            max_concurrent_downloads: 1,
+            dl_rate_limit: 0,
+            max_retries: 0,
+            network_type: 1,
+            allow_mobile_data: false,
+        };
+        let chosen = temp.path().join("chosen");
+        let mut manager = Manager::new(config.clone()).unwrap();
+        let mut params: TaskParams = serde_json::from_str(
+            r#"{"app_id":"fixture","protocol":"http","task_id":"https://example.test/a"}"#,
+        )
+        .unwrap();
+        assert!(manager.add_task(params.clone()).is_err());
+        params.save_path = Some("relative".into());
+        assert!(manager.add_task(params.clone()).is_err());
+        params.save_path = Some(chosen.clone());
+        manager.add_task(params.clone()).unwrap();
+        let mut next = params.clone();
+        next.task_id = Some("https://example.test/b".into());
+        next.save_path = Some(temp.path().join("download"));
+        manager.add_task(next.clone()).unwrap();
+        drop(manager);
+        let manager = Manager::new(config).unwrap();
+        assert_eq!(manager.require_task(&params).unwrap().directory, chosen);
+        assert_eq!(
+            manager.require_task(&next).unwrap().directory,
+            temp.path().join("download")
+        );
+    }
+
+    #[test]
     fn interrupted_deletion_can_be_retried_after_restart() {
         let temp = tempfile::tempdir().unwrap();
         let config = Config {
             client_id: "fixture".into(),
-            save_path_map: HashMap::from([("document".into(), temp.path().to_owned())]),
-            default_save_key: "document".into(),
+            document_path: temp.path().to_owned(),
             max_concurrent_downloads: 1,
             dl_rate_limit: 0,
             max_retries: 0,
@@ -799,6 +811,7 @@ mod tests {
         };
         let params = TaskParams {
             app_id: config.client_id.clone(),
+            save_path: Some(temp.path().join("download")),
             protocol: Some(Protocol::Http),
             task_id: Some("https://example.test/interrupted".into()),
             ..Default::default()
@@ -820,8 +833,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let config = Config {
             client_id: "fixture".into(),
-            save_path_map: HashMap::from([("document".into(), temp.path().to_path_buf())]),
-            default_save_key: "document".into(),
+            document_path: temp.path().to_path_buf(),
             max_concurrent_downloads: 5,
             dl_rate_limit: 0,
             max_retries: 2,
@@ -830,6 +842,7 @@ mod tests {
         };
         let params = |id: &str| TaskParams {
             app_id: config.client_id.clone(),
+            save_path: Some(temp.path().join("download")),
             protocol: Some(Protocol::Http),
             task_id: Some(id.to_owned()),
             ..TaskParams::default()
@@ -841,7 +854,7 @@ mod tests {
             manager.add_task(params(active)).unwrap();
             let mut task = HttpEngine::draft_task(&params(finished)).unwrap();
             task.status = Status::Completed;
-            task.sandbox_save_path = "document".into();
+            task.save_path = temp.path().join("download");
             manager.store.save(&task).unwrap();
             let mut independent = HttpEngine::draft_task(&TaskParams {
                 app_id: "another-app".into(),
@@ -849,7 +862,7 @@ mod tests {
             })
             .unwrap();
             independent.status = Status::Paused;
-            independent.sandbox_save_path = "document".into();
+            independent.save_path = temp.path().join("download");
             manager.store.save(&independent).unwrap();
             independent.task_id = "https://example.test/another-completed".into();
             independent.status = Status::Completed;
@@ -933,8 +946,7 @@ mod tests {
         fs::write(&source, payload).unwrap();
         let mut config = Config {
             client_id: "fixture".into(),
-            save_path_map: HashMap::from([("document".into(), documents.clone())]),
-            default_save_key: "document".into(),
+            document_path: documents.clone(),
             max_concurrent_downloads: 5,
             dl_rate_limit: 0,
             max_retries: 2,
@@ -943,6 +955,7 @@ mod tests {
         };
         let mut manager = Manager::new(config.clone()).unwrap();
         let identity = TaskParams {
+            save_path: Some(documents.join("download")),
             app_id: "fixture".into(),
             protocol: Some(Protocol::Torrent),
             task_id: Some(id.clone()),
@@ -1021,9 +1034,11 @@ mod tests {
         drop(db);
         let moved_documents = root.join("Moved Documents");
         fs::rename(&documents, &moved_documents).unwrap();
-        config
-            .save_path_map
-            .insert("document".into(), moved_documents.clone());
+        config.document_path = moved_documents.clone();
+        TaskStore::open(&moved_documents.join("application/db"))
+            .unwrap()
+            .prepare_paths(&moved_documents, true)
+            .unwrap();
         let mut manager = Manager::new(config.clone()).unwrap();
         let task = &manager.tasks[&(String::from("fixture"), Protocol::Torrent, id.clone())];
         assert_eq!(task.status, Status::Queued);
@@ -1053,10 +1068,8 @@ mod tests {
             .unwrap();
         assert!(manager.tasks.is_empty());
         let chosen = root.join("Custom Download");
-        config.save_path_map.insert("chosen".into(), chosen.clone());
-        config.default_save_key = "chosen".into();
-        manager.configure(config).unwrap();
         let magnet = TaskParams {
+            save_path: Some(chosen.clone()),
             magnet_url: Some(format!("magnet:?xt=urn:btih:{id}")),
             ..identity.clone()
         };

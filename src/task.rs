@@ -19,6 +19,8 @@ pub(crate) struct TaskParams {
     pub app_id: String,
     pub protocol: Option<Protocol>,
     pub task_id: Option<String>,
+    /// 添加任务时由 App 指定的绝对保存目录，解析和控制操作无需提供。
+    pub save_path: Option<PathBuf>,
     /// None 保留原选择，空集合表示全选。
     pub file_selection: Option<Vec<u32>>,
     #[serde(default)]

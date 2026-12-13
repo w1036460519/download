@@ -366,6 +366,10 @@ impl Manager {
 
     /// 先为文件清单分配落盘路径，再由调用方落库并启动正文下载。
     pub(super) fn prepare_torrent_path(&self, task: &mut Task) -> TaskResult<()> {
+        if task.directory.as_os_str().is_empty() {
+            return Err(failed("下载目录不可用"));
+        }
+        self.check_download_root(&task.directory)?;
         let mut roots = Vec::new();
         for file in &task.files {
             if !valid_relative(&file.relative_path) {
@@ -419,11 +423,25 @@ impl Manager {
         Ok(())
     }
 
+    /// 父目录已被占用时，给子文件追加编号也无法解决冲突。
+    fn check_download_root(&self, directory: &Path) -> TaskResult<()> {
+        if self.tasks.values().any(|other| {
+            !other.directory.as_os_str().is_empty()
+                && other.wrapper_path.as_ref().is_some_and(|p| !p.as_os_str().is_empty())
+                && directory.starts_with(&other.directory)
+        }) {
+            return Err(super::input("所选目录位于其他未完成任务的包装目录内"));
+        }
+        Ok(())
+    }
+
     /// 数据库已确认但尚未写盘的文件或包装目录也占用候选路径。
     fn download_path_reserved(&self, path: &Path) -> bool {
         let overlaps = |saved: &Path| saved.starts_with(path) || path.starts_with(saved);
         self.tasks.values().any(|other| {
-            if other.protocol == Protocol::Torrent && other.wrapper_path.is_none() {
+            if other.directory.as_os_str().is_empty()
+                || (other.protocol == Protocol::Torrent && other.wrapper_path.is_none())
+            {
                 return false;
             }
             other.wrapper_path.as_ref().is_some_and(|wrapper| {
@@ -473,6 +491,7 @@ impl Manager {
         {
             return Err(failed("下载目录或文件名称无效"));
         }
+        self.check_download_root(&task.directory)?;
         let path = reserve_file(&task.directory, name, |path| {
             self.download_path_reserved(path)
         })

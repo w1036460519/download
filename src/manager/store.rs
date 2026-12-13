@@ -21,16 +21,32 @@ impl TaskStore {
         let mut db = Connection::open(work_dir.join("tasks.sqlite3"))?;
         db.execute_batch("PRAGMA foreign_keys = ON;")?;
         let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if version > 1 {
+        if version > 2 {
             return Err("任务数据库版本高于当前程序支持的版本".into());
         }
-        if version == 0 {
+        if version < 2 {
             let tx = db.transaction()?;
-            tx.execute_batch(include_str!("schema.sql"))?;
-            tx.pragma_update(None, "user_version", 1)?;
+            if version == 1 {
+                tx.execute_batch("ALTER TABLE tasks RENAME COLUMN sandbox_save_path TO save_path")?;
+            } else {
+                tx.execute_batch(include_str!("schema.sql"))?;
+            }
+            tx.pragma_update(None, "user_version", 2)?;
             tx.commit()?;
         }
         Ok(Self(db))
+    }
+
+    /// 旧版默认目录使用 document。iOS 的全部下载都保存在当前容器的固定目录。
+    pub(super) fn prepare_paths(&self, documents: &Path, ios: bool) -> Result<()> {
+        let path = documents.join("download");
+        let sql = if ios {
+            "UPDATE tasks SET save_path = ?1 WHERE save_path <> ?1"
+        } else {
+            "UPDATE tasks SET save_path = ?1 WHERE save_path = 'document'"
+        };
+        self.0.execute(sql, [path.to_string_lossy().as_ref()])?;
+        Ok(())
     }
 
     /// 查询任务及其文件和续传数据。App 标识为空时加载所有 App。
@@ -44,7 +60,7 @@ impl TaskStore {
         let id = identity.map(|(_, id)| id);
         let mut stmt = self.0.prepare(
             "SELECT id, task_id, app_id, protocol, magnet_url, torrent_path, name,
-                    sandbox_save_path, wrapper_path, status, total_size, total_done,
+                    save_path, wrapper_path, status, total_size, total_done,
                     supports_range, download_rate_history, upload_rate_history,
                     max_download_rate, max_upload_rate, created_at, updated_at, completed_at,
                     last_error, delete_files
@@ -91,7 +107,7 @@ impl TaskStore {
                     .map(serde_json::from_str::<TorrentLocation>)
                     .transpose()?,
                 name: row.get(6)?,
-                sandbox_save_path: row.get(7)?,
+                save_path: row.get::<_, String>(7)?.into(),
                 wrapper_path: row.get::<_, Option<String>>(8)?.map(Into::into),
                 status: parse_json(row, 9)?,
                 total_size: optional_u64(row, 10)?,
@@ -114,6 +130,7 @@ impl TaskStore {
                 upload_rate: None,
                 http_parts: Default::default(),
             };
+            task.restore_directory();
             let mut file_rows = files.query([row_id])?;
             while let Some(file) = file_rows.next()? {
                 let segments: Option<String> = file.get(4)?;
@@ -206,13 +223,13 @@ impl TaskStore {
     fn write(tx: &Transaction<'_>, task: &Task) -> Result<()> {
         let row_id: i64 = tx.query_row(
             "INSERT INTO tasks (app_id, protocol, task_id, magnet_url, torrent_path, name,
-             sandbox_save_path, wrapper_path, status, total_size, total_done, supports_range,
+             save_path, wrapper_path, status, total_size, total_done, supports_range,
              download_rate_history, upload_rate_history, max_download_rate, max_upload_rate,
              created_at, updated_at, completed_at, last_error, delete_files)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
              ON CONFLICT(app_id, protocol, task_id) DO UPDATE SET
                magnet_url=excluded.magnet_url, torrent_path=excluded.torrent_path, name=excluded.name,
-               sandbox_save_path=excluded.sandbox_save_path, wrapper_path=excluded.wrapper_path,
+               save_path=excluded.save_path, wrapper_path=excluded.wrapper_path,
                status=excluded.status, total_size=excluded.total_size, total_done=excluded.total_done,
                supports_range=excluded.supports_range, download_rate_history=excluded.download_rate_history,
                upload_rate_history=excluded.upload_rate_history, max_download_rate=excluded.max_download_rate,
@@ -221,7 +238,7 @@ impl TaskStore {
              RETURNING id",
             params![task.client_id, task.protocol as u8, task.task_id, task.magnet_url,
                 task.torrent_path.as_ref().map(serde_json::to_string).transpose()?, task.name,
-                task.sandbox_save_path, task.wrapper_path.as_deref().map(Path::to_string_lossy),
+                task.save_path.to_string_lossy(), task.wrapper_path.as_deref().map(Path::to_string_lossy),
                 serde_json::to_string(&task.status)?, task.total_size.map(i64::try_from).transpose()?, i64::try_from(task.total_done)?, task.supports_range,
                 serde_json::to_string(&task.download_rate_history)?, serde_json::to_string(&task.upload_rate_history)?,
                 task.max_rate, task.max_upload_rate, i64::try_from(task.created_at)?, i64::try_from(task.modified_at)?, i64::try_from(task.completed_at)?,
@@ -294,17 +311,48 @@ mod tests {
 
     use crate::{
         http::Checkpoint,
-        manager::Config,
         task::{SegmentStatus, TaskParams},
     };
-    use std::collections::HashMap;
+
+    #[test]
+    fn upgrade_preserves_custom_paths_and_rebases_ios_before_loading() {
+        let temp = tempfile::tempdir().unwrap();
+        let documents = temp.path().join("Documents");
+        let custom = temp.path().join("chosen");
+        let db = Connection::open(temp.path().join("tasks.sqlite3")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE tasks (sandbox_save_path TEXT NOT NULL);
+            PRAGMA user_version = 1;
+            INSERT INTO tasks VALUES ('document');",
+        )
+        .unwrap();
+        db.execute("INSERT INTO tasks VALUES (?1)", [custom.to_str().unwrap()])
+            .unwrap();
+        drop(db);
+        let store = TaskStore::open(temp.path()).unwrap();
+        store.prepare_paths(&documents, false).unwrap();
+        let read = || {
+            store
+                .0
+                .prepare("SELECT save_path FROM tasks ORDER BY rowid")
+                .unwrap()
+                .query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .map(|s| std::path::PathBuf::from(s.unwrap()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(read(), vec![documents.join("download"), custom]);
+        let moved = temp.path().join("new/Documents");
+        store.prepare_paths(&moved, true).unwrap();
+        assert_eq!(read(), vec![moved.join("download"); 2]);
+    }
 
     #[test]
     fn persists_segments_rebases_paths_and_cascades_delete() {
         let temp = tempfile::tempdir().unwrap();
         let work = temp.path();
         let new_documents = work.join("new/documents");
-        let custom = work.join("custom");
+
         let url = "https://example.test/sample";
         let mut task = Task::draft(
             &TaskParams {
@@ -315,7 +363,7 @@ mod tests {
             url.into(),
             "a.bin".into(),
         );
-        task.sandbox_save_path = "document".into();
+        task.save_path = "document".into();
         task.wrapper_path = Some("a (2)".into());
         task.total_size = Some(100);
         task.supports_range = true;
@@ -343,21 +391,8 @@ mod tests {
         drop(db);
 
         let db = TaskStore::open(work).unwrap();
-        let config = Config {
-            save_path_map: HashMap::from([
-                ("document".into(), new_documents.clone()),
-                (custom.to_string_lossy().into_owned(), custom.clone()),
-            ]),
-            client_id: "test".into(),
-            default_save_key: "document".into(),
-            max_concurrent_downloads: 5,
-            dl_rate_limit: 0,
-            max_retries: 2,
-            network_type: 1,
-            allow_mobile_data: false,
-        };
-        let mut task = db.load(Some("test"), None, None).unwrap().pop().unwrap();
-        task.resolve(&config);
+        db.prepare_paths(&new_documents, true).unwrap();
+        let task = db.load(Some("test"), None, None).unwrap().pop().unwrap();
         assert_eq!(task.status, Status::Paused);
         assert_eq!(task.total_done, 50);
         let target = new_documents.join("download/a (2)/a.bin");
@@ -368,8 +403,6 @@ mod tests {
         let segments = task.files[0].segments.as_ref().unwrap();
         assert_eq!(segments.len(), 4);
         assert_eq!(segments[3].status, SegmentStatus::Pending);
-        assert_eq!(config.resolve(&custom.to_string_lossy()), Some(custom));
-        assert_eq!(config.resolve("missing"), None);
         assert!(
             db.load(Some("different-app"), None, None)
                 .unwrap()

@@ -41,7 +41,7 @@ impl Status {
 /// SQLite 中 torrent_path 保存的相对定位信息。
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) struct TorrentLocation {
-    /// Documents 在 App 路径映射中的键。
+    /// 已归档种子固定使用 document，沿用已有数据库格式。
     sandbox_torrent_path: String,
     /// 固定种子目录 torrent。
     wrapper_path: String,
@@ -77,7 +77,7 @@ impl TorrentLocation {
     }
 }
 
-/// 内存任务。实际路径从 App 映射解析，数据库只保存原始路径键。
+/// 内存任务。加载时将保存目录与可选的包装目录组合。
 #[derive(Clone)]
 pub(crate) struct Task {
     /// 对外任务标识，HTTP 为原始 URL，BT 为 info hash。
@@ -88,8 +88,8 @@ pub(crate) struct Task {
     pub(crate) magnet_url: Option<String>,
     /// 种子副本的持久化位置。
     pub(crate) torrent_path: Option<TorrentLocation>,
-    /// App 路径映射键，默认使用 document。
-    pub(crate) sandbox_save_path: String,
+    /// 添加任务时指定的绝对保存目录，不含 BT 包装目录。
+    pub(crate) save_path: PathBuf,
     /// None 表示未分配，空路径表示已分配至下载根目录，其他值是包装目录。
     pub(crate) wrapper_path: Option<PathBuf>,
     /// 按原始文件索引保存的任务文件。
@@ -145,7 +145,7 @@ impl Task {
             protocol,
             magnet_url: params.magnet_url.clone(),
             torrent_path: None,
-            sandbox_save_path: String::new(),
+            save_path: PathBuf::new(),
             wrapper_path: None,
             files: Vec::new(),
             bt_file_progress: Vec::new(),
@@ -172,20 +172,16 @@ impl Task {
         }
     }
 
-    /// 根据目录映射定位任务目录和归档种子。
-    pub(crate) fn resolve(&mut self, config: &Config) {
-        self.directory = config
-            .resolve(&self.sandbox_save_path)
-            .and_then(|root| {
-                self.wrapper_path.as_ref().map_or_else(
-                    || Some(root.clone()),
-                    |subdir| {
-                        (subdir.as_os_str().is_empty() || valid_relative(subdir))
-                            .then(|| root.join(subdir))
-                    },
-                )
-            })
-            .unwrap_or_default();
+    /// 未迁移的目录标识或无效包装路径不得用于文件操作。
+    pub(super) fn restore_directory(&mut self) {
+        if !self.save_path.is_absolute() {
+            return;
+        }
+        self.directory = match &self.wrapper_path {
+            Some(path) if !path.as_os_str().is_empty() && !valid_relative(path) => PathBuf::new(),
+            Some(path) => self.save_path.join(path),
+            None => self.save_path.clone(),
+        };
     }
 
     /// 从文件已下载区间构造引擎续传参数。

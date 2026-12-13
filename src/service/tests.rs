@@ -1,7 +1,6 @@
 use super::*;
 use crate::task::Protocol;
 use std::{
-    collections::HashMap,
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
@@ -78,8 +77,7 @@ fn http_scheduler_starts_pauses_and_resumes_without_overwriting_files() {
 
     let mut config = Config {
         client_id: "test".into(),
-        save_path_map: HashMap::from([("document".into(), temp.path().to_owned())]),
-        default_save_key: "document".into(),
+        document_path: temp.path().to_owned(),
         max_concurrent_downloads: 1,
         dl_rate_limit: 16 * 1024,
         max_retries: 0,
@@ -88,6 +86,7 @@ fn http_scheduler_starts_pauses_and_resumes_without_overwriting_files() {
     };
     let params = TaskParams {
         app_id: "test".into(),
+        save_path: Some(temp.path().join("download")),
         protocol: Some(Protocol::Http),
         task_id: Some(url),
         ..TaskParams::default()
@@ -95,6 +94,7 @@ fn http_scheduler_starts_pauses_and_resumes_without_overwriting_files() {
     let service = Service::start(config.clone(), |_| CString::default()).unwrap();
     let torrent = TaskParams {
         app_id: "test".into(),
+        save_path: Some(temp.path().join("download")),
         protocol: Some(Protocol::Torrent),
         task_id: Some("0123456789012345678901234567890123456789".into()),
         magnet_url: Some("magnet:?xt=urn:btih:0123456789012345678901234567890123456789".into()),
@@ -217,8 +217,7 @@ fn check_torrent_storage(collision: bool) {
     fs::write(&path, seed).unwrap();
     let mut config = Config {
         client_id: "test".into(),
-        save_path_map: HashMap::from([("document".into(), temp.path().to_owned())]),
-        default_save_key: "document".into(),
+        document_path: temp.path().to_owned(),
         max_concurrent_downloads: 1,
         dl_rate_limit: 0,
         max_retries: 0,
@@ -228,6 +227,7 @@ fn check_torrent_storage(collision: bool) {
     let service = Service::start(config.clone(), |_| CString::default()).unwrap();
     let mut params = TaskParams {
         app_id: "test".into(),
+        save_path: Some(temp.path().join("download")),
         protocol: Some(Protocol::Torrent),
         torrent_path: Some(path),
         ..TaskParams::default()
@@ -405,8 +405,7 @@ fn download_magnet(conflict: bool) {
 
     let config = Config {
         client_id: "test".into(),
-        save_path_map: HashMap::from([("document".into(), temp.path().to_owned())]),
-        default_save_key: "document".into(),
+        document_path: temp.path().to_owned(),
         max_concurrent_downloads: 1,
         dl_rate_limit: 0,
         max_retries: 0,
@@ -416,6 +415,7 @@ fn download_magnet(conflict: bool) {
     let service = Service::start(config, |_| CString::default()).unwrap();
     let params = TaskParams {
         app_id: "test".into(),
+        save_path: Some(temp.path().join("download")),
         protocol: Some(Protocol::Torrent),
         task_id: Some(id.clone()),
         magnet_url: Some(format!(
@@ -433,7 +433,10 @@ fn download_magnet(conflict: bool) {
     assert_eq!(completed.files[0].full_path.as_ref(), Some(&path));
     assert_eq!(fs::read(&path).unwrap(), b"hello");
     if conflict {
-        assert_eq!(fs::read(directory.join("payload.bin")).unwrap(), b"existing");
+        assert_eq!(
+            fs::read(directory.join("payload.bin")).unwrap(),
+            b"existing"
+        );
     }
     assert!(completed.torrent_path.is_none());
     web_server.join().unwrap();
