@@ -38,14 +38,15 @@ impl TaskStore {
     }
 
     /// 旧版默认目录使用 document。iOS 的全部下载都保存在当前容器的固定目录。
-    pub(super) fn prepare_paths(&self, documents: &Path, ios: bool) -> Result<()> {
+    pub(super) fn prepare_paths(&self, documents: &Path, ios: bool, client_id: &str) -> Result<()> {
         let path = documents.join("download");
         let sql = if ios {
-            "UPDATE tasks SET save_path = ?1 WHERE save_path <> ?1"
+            "UPDATE tasks SET save_path = ?1 WHERE app_id = ?2 AND save_path <> ?1"
         } else {
-            "UPDATE tasks SET save_path = ?1 WHERE save_path = 'document'"
+            "UPDATE tasks SET save_path = ?1 WHERE app_id = ?2 AND save_path = 'document'"
         };
-        self.0.execute(sql, [path.to_string_lossy().as_ref()])?;
+        self.0
+            .execute(sql, params![path.to_string_lossy(), client_id])?;
         Ok(())
     }
 
@@ -66,19 +67,14 @@ impl TaskStore {
                     last_error, delete_files
              FROM tasks AS t WHERE (?1 IS NULL OR app_id=?1)
                AND (?2 IS NULL OR (status = ?3) = ?2)
-               AND (?4 IS NULL OR (protocol = ?4 AND (
-                    task_id = ?5 OR (protocol = 1 AND EXISTS (
-                        SELECT 1 FROM task_extents AS e WHERE e.task_id = t.id AND e.btih = ?5
-                    ))
-               )))
-             ORDER BY task_id = ?5 DESC",
+               AND (?4 IS NULL OR (protocol = ?4 AND task_id = ?5))",
         )?;
         let mut files = self.0.prepare(
             "SELECT file_index, relative_path, size, selected, segments
              FROM task_files WHERE task_id=?1 ORDER BY file_index",
         )?;
         let mut extents = self.0.prepare(
-            "SELECT format_version, http_etag, http_content_length, bt_resume_blob, btih
+            "SELECT format_version, http_etag, http_content_length, bt_resume_blob
              FROM task_extents WHERE task_id=?1",
         )?;
         let mut rows = stmt.query(params![
@@ -112,6 +108,7 @@ impl TaskStore {
                 status: parse_json(row, 9)?,
                 total_size: optional_u64(row, 10)?,
                 total_done: read_u64(row, 11)?,
+                bt_piece_bytes: None,
                 supports_range: row.get(12)?,
                 download_rate_history: parse_json(row, 13)?,
                 upload_rate_history: parse_json(row, 14)?,
@@ -124,7 +121,7 @@ impl TaskStore {
                 delete_files: row.get(21)?,
                 directory: Default::default(),
                 files: Vec::new(),
-                bt_file_progress: Vec::new(),
+
                 extents: TaskExtents::default(),
                 rate: -1.0,
                 upload_rate: None,
@@ -150,7 +147,6 @@ impl TaskStore {
                             http_etag: row.get(1)?,
                             http_content_length: optional_u64(row, 2)?,
                             bt_resume_blob: row.get(3)?,
-                            btih: row.get(4)?,
                         },
                     ))
                 })
@@ -185,6 +181,53 @@ impl TaskStore {
     pub fn save(&mut self, task: &Task) -> Result<()> {
         let tx = self.0.transaction()?;
         Self::write(&tx, task)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 进度采样不删除重建文件表。仅更新区间发生变化的文件。
+    pub fn save_bt_progress(
+        &mut self,
+        task: &Task,
+        indices: &std::collections::HashSet<u32>,
+    ) -> Result<()> {
+        let tx = self.0.transaction()?;
+        let id: i64 = tx.query_row(
+            "UPDATE tasks SET total_done=?1, updated_at=?2, download_rate_history=?3,
+             upload_rate_history=?4, max_download_rate=?5, max_upload_rate=?6
+             WHERE app_id=?7 AND protocol=?8 AND task_id=?9 RETURNING id",
+            params![
+                i64::try_from(task.total_done)?,
+                i64::try_from(task.modified_at)?,
+                serde_json::to_string(&task.download_rate_history)?,
+                serde_json::to_string(&task.upload_rate_history)?,
+                task.max_rate,
+                task.max_upload_rate,
+                task.client_id,
+                task.protocol as u8,
+                task.task_id
+            ],
+            |row| row.get(0),
+        )?;
+        if !indices.is_empty() {
+            let mut update = tx.prepare_cached(
+                "UPDATE task_files SET segments=?1 WHERE task_id=?2 AND file_index=?3",
+            )?;
+            for index in indices {
+                let pos = task
+                    .files
+                    .binary_search_by_key(index, |f| f.index)
+                    .map_err(|_| "BT 文件索引不存在")?;
+                if update.execute(params![
+                    serde_json::to_string(&task.files[pos].segments)?,
+                    id,
+                    index
+                ])? != 1
+                {
+                    return Err("保存 BT 区间时文件不存在".into());
+                }
+            }
+        }
         tx.commit()?;
         Ok(())
     }
@@ -267,16 +310,16 @@ impl TaskStore {
             ])?;
         }
         let ext = &task.extents;
-        if ext.http_etag.is_some() || ext.bt_resume_blob.is_some() || ext.btih.is_some() {
+        if ext.http_etag.is_some() || ext.bt_resume_blob.is_some() {
             tx.execute(
                 "INSERT INTO task_extents (task_id,format_version,http_etag,
-                 http_content_length,bt_resume_blob,btih,updated_at) VALUES (?1,1,?2,?3,?4,?5,?6)
+                 http_content_length,bt_resume_blob,updated_at) VALUES (?1,1,?2,?3,?4,?5)
                  ON CONFLICT(task_id) DO UPDATE SET format_version=excluded.format_version,
                  http_etag=excluded.http_etag,
-                 http_content_length=excluded.http_content_length,bt_resume_blob=excluded.bt_resume_blob, btih=excluded.btih,
+                 http_content_length=excluded.http_content_length,bt_resume_blob=excluded.bt_resume_blob,
                  updated_at=excluded.updated_at",
                 params![row_id, ext.http_etag, ext.http_content_length.map(i64::try_from).transpose()?,
-                    ext.bt_resume_blob, ext.btih, i64::try_from(task.modified_at)?],
+                    ext.bt_resume_blob, i64::try_from(task.modified_at)?],
             )?;
         } else {
             tx.execute("DELETE FROM task_extents WHERE task_id=?1", [row_id])?;
@@ -321,16 +364,19 @@ mod tests {
         let custom = temp.path().join("chosen");
         let db = Connection::open(temp.path().join("tasks.sqlite3")).unwrap();
         db.execute_batch(
-            "CREATE TABLE tasks (sandbox_save_path TEXT NOT NULL);
+            "CREATE TABLE tasks (sandbox_save_path TEXT NOT NULL, app_id TEXT NOT NULL DEFAULT 'test');
             PRAGMA user_version = 1;
-            INSERT INTO tasks VALUES ('document');",
+            INSERT INTO tasks(sandbox_save_path) VALUES ('document');",
         )
         .unwrap();
-        db.execute("INSERT INTO tasks VALUES (?1)", [custom.to_str().unwrap()])
-            .unwrap();
+        db.execute(
+            "INSERT INTO tasks(sandbox_save_path) VALUES (?1)",
+            [custom.to_str().unwrap()],
+        )
+        .unwrap();
         drop(db);
         let store = TaskStore::open(temp.path()).unwrap();
-        store.prepare_paths(&documents, false).unwrap();
+        store.prepare_paths(&documents, false, "test").unwrap();
         let read = || {
             store
                 .0
@@ -343,7 +389,7 @@ mod tests {
         };
         assert_eq!(read(), vec![documents.join("download"), custom]);
         let moved = temp.path().join("new/Documents");
-        store.prepare_paths(&moved, true).unwrap();
+        store.prepare_paths(&moved, true, "test").unwrap();
         assert_eq!(read(), vec![moved.join("download"); 2]);
     }
 
@@ -391,7 +437,7 @@ mod tests {
         drop(db);
 
         let db = TaskStore::open(work).unwrap();
-        db.prepare_paths(&new_documents, true).unwrap();
+        db.prepare_paths(&new_documents, true, "test").unwrap();
         let task = db.load(Some("test"), None, None).unwrap().pop().unwrap();
         assert_eq!(task.status, Status::Paused);
         assert_eq!(task.total_done, 50);

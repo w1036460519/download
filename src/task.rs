@@ -108,7 +108,7 @@ pub(crate) struct TaskFile {
     pub size: Option<u64>,
     /// 用户是否选择下载该文件。
     pub selected: bool,
-    /// HTTP 文件的覆盖区间，BT 由 libtorrent 管理。
+    /// 文件内的覆盖区间。BT 仅记录已校验的 piece，恢复仍由 libtorrent 校验。
     pub segments: Option<Vec<Segment>>,
 }
 
@@ -145,7 +145,7 @@ impl TaskFile {
     }
 }
 
-/// HTTP 文件的半开区间，区间末尾偏移不包含在内。
+/// 文件的半开区间，区间末尾偏移不包含在内。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Segment {
     /// 起始字节偏移。
@@ -173,8 +173,6 @@ pub(crate) struct TaskExtents {
     pub http_content_length: Option<u64>,
     /// libtorrent 序列化后的恢复数据。
     pub bt_resume_blob: Option<Vec<u8>>,
-    /// BT 混合种子的 v1 别名。
-    pub btih: Option<String>,
 }
 
 /// 补齐待下载空隙，合并相邻已下载区间。

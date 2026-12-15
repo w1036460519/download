@@ -79,6 +79,7 @@ fn http_scheduler_starts_pauses_and_resumes_without_overwriting_files() {
         client_id: "test".into(),
         document_path: temp.path().to_owned(),
         max_concurrent_downloads: 1,
+        seed_ratio_limit: 0,
         dl_rate_limit: 16 * 1024,
         max_retries: 0,
         network_type: 2,
@@ -125,12 +126,34 @@ fn http_scheduler_starts_pauses_and_resumes_without_overwriting_files() {
     service.resume_task(params.clone()).unwrap();
     config.network_type = 0;
     service.configure(config.clone()).unwrap();
-    wait_status(&service, &params, Status::Downloading);
+    let active = wait_status(&service, &params, Status::Downloading);
     assert_eq!(requests.load(Ordering::Relaxed), 1);
+    // 模拟切网前 App 尚未领取的 HTTP 进度。
+    let key = service.lock_manager().operation_key(&params).unwrap();
+    service
+        .events
+        .delivery
+        .lock()
+        .unwrap()
+        .pending
+        .insert(key.clone(), active);
+    config.network_type = 2;
+    service.configure(config.clone()).unwrap();
+    wait_status(&service, &params, Status::Queued);
+    assert!(
+        !service
+            .events
+            .delivery
+            .lock()
+            .unwrap()
+            .pending
+            .contains_key(&key)
+    );
     service.pause_task(params.clone()).unwrap();
     wait_status(&service, &params, Status::Paused);
 
     drop(service);
+    config.network_type = 1;
     config.dl_rate_limit = 0;
     let service = Service::start(config, |_| CString::default()).unwrap();
     wait_status(&service, &params, Status::Paused);
@@ -159,11 +182,22 @@ fn http_scheduler_starts_pauses_and_resumes_without_overwriting_files() {
 
 #[test]
 fn torrent_downloads_from_web_seed_and_removes_its_files() {
-    check_torrent_storage(false);
-    check_torrent_storage(true);
+    check_torrent_storage(StorageCase::Normal);
+    check_torrent_storage(StorageCase::Collision);
+    check_torrent_storage(StorageCase::Sharing);
+    check_torrent_storage(StorageCase::ReadOnly);
 }
 
-fn check_torrent_storage(collision: bool) {
+enum StorageCase {
+    Normal,
+    Collision,
+    Sharing,
+    ReadOnly,
+}
+
+fn check_torrent_storage(case: StorageCase) {
+    let collision = matches!(case, StorageCase::Collision | StorageCase::Sharing);
+    let sharing = matches!(case, StorageCase::Sharing);
     let temp = tempfile::tempdir().unwrap();
     let directory = temp.path().join("download");
     fs::create_dir(&directory).unwrap();
@@ -219,6 +253,7 @@ fn check_torrent_storage(collision: bool) {
         client_id: "test".into(),
         document_path: temp.path().to_owned(),
         max_concurrent_downloads: 1,
+        seed_ratio_limit: if sharing { 3 } else { 0 },
         dl_rate_limit: 0,
         max_retries: 0,
         network_type: 2,
@@ -247,6 +282,36 @@ fn check_torrent_storage(collision: bool) {
         existing.clone()
     };
     assert_eq!(queued.files[0].full_path.as_ref(), Some(&expected));
+    if matches!(case, StorageCase::ReadOnly) {
+        // 选定路径后模拟文件变为只读。特权用户仍可写入时跳过权限断言。
+        fs::write(&expected, []).unwrap();
+        let original = fs::metadata(&expected).unwrap().permissions();
+        let mut readonly = original.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&expected, readonly).unwrap();
+        let denied = fs::OpenOptions::new().write(true).open(&expected).is_err();
+        config.network_type = 1;
+        service.configure(config).unwrap();
+        let task = wait_status(
+            &service,
+            &params,
+            if denied {
+                Status::Error
+            } else {
+                Status::Completed
+            },
+        );
+        fs::set_permissions(&expected, original).unwrap();
+        if denied {
+            assert!(
+                task.last_error.contains("BT 文件读写失败"),
+                "{}",
+                task.last_error
+            );
+        }
+        server.join().unwrap();
+        return;
+    }
     config.network_type = 1;
     service.configure(config.clone()).unwrap();
     let task = wait_status(&service, &params, Status::Completed);
@@ -264,6 +329,20 @@ fn check_torrent_storage(collision: bool) {
                 .to_string_lossy()
                 .starts_with(".download-owner-")
         }));
+    }
+    if sharing {
+        // 做种中的任务也应提交移除请求，并只清理属于该任务的文件。
+        params.delete_files = true;
+        service.delete_task(params).unwrap();
+        // 移除句柄成功即可返回，libtorrent 在磁盘线程删除文件。
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while expected.exists() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(fs::read(&existing).unwrap(), b"existing");
+        server.join().unwrap();
+        return;
     }
     drop(service);
     let service = Service::start(config, |_| CString::default()).unwrap();
@@ -407,6 +486,7 @@ fn download_magnet(conflict: bool) {
         client_id: "test".into(),
         document_path: temp.path().to_owned(),
         max_concurrent_downloads: 1,
+        seed_ratio_limit: 0,
         dl_rate_limit: 0,
         max_retries: 0,
         network_type: 1,

@@ -1,6 +1,6 @@
 {
   "name": "download-native",
-  "builtin-baseline": "771b0a2e7c473c3a6bee56553be4d5bb32bb653c",
+  "builtin-baseline": "0b63cec55daf4655e4881399c48bb644ee6c39ff",
   "dependencies": [
     {
       "name": "libtorrent",
@@ -11,6 +11,6 @@
     }
   ],
   "overrides": [
-    { "name": "libtorrent", "version": "2.1.1" }
+    { "name": "libtorrent", "version": "2.1.3" }
   ]
 }

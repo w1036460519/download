@@ -102,6 +102,7 @@ pub(crate) struct Service {
     wake: Option<mpsc::SyncSender<()>>,
     events: Arc<Events>,
     scheduler: Option<thread::JoinHandle<()>>,
+    torrent_poller: tokio::task::JoinHandle<()>,
 }
 
 impl Service {
@@ -125,6 +126,7 @@ impl Service {
             }
         })));
         let manager = Arc::new(Mutex::new(manager));
+        let torrent_poller = Manager::start_bt_polling(&manager, &handle);
         let worker = Arc::clone(&manager);
         let scheduler = thread::Builder::new()
             .name("download-scheduler".into())
@@ -146,6 +148,7 @@ impl Service {
             wake: Some(wake),
             events,
             scheduler: Some(scheduler),
+            torrent_poller,
         };
         tracing::info!("下载服务已启动，调度间隔 250 毫秒");
         service.wake_scheduler();
@@ -179,12 +182,12 @@ impl Service {
         Ok(lock)
     }
 
-    /// 等待引擎停止写盘。等待期间管理器可以处理其他任务。
+    /// 仅 HTTP 作业需要等待写盘停止。BT 直接提交暂停或删除请求。
     fn stop_task(&self, params: TaskParams, delete: bool) -> TaskResult<()> {
         let lock = self.task_operation_lock(&params)?;
         let _operation = lock.lock().unwrap_or_else(|error| error.into_inner());
         let mut manager = self.lock_manager();
-        if let Some((key, run)) = manager.take_run(&params)? {
+        if let Some((key, run)) = manager.take_run(&params, delete)? {
             // 只在等待引擎退出时释放管理器锁。排队任务必须在同一临界区内暂停或删除。
             drop(manager);
             tracing::info!(delete, "等待后台作业停止，任务 {}", key.2);
@@ -274,7 +277,21 @@ impl Service {
     }
 
     pub fn configure(&self, config: Config) -> TaskResult<()> {
-        self.lock_manager().configure(config)?;
+        let blocked = !config.network_allowed();
+        let mut manager = self.lock_manager();
+        manager.configure(config)?;
+        if blocked {
+            // 清掉切网前还未发出的传输进度，保留排队、暂停、完成和删除通知。
+            let mut delivery = self
+                .events
+                .delivery
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            delivery.pending.retain(|_, task| {
+                task.status != Status::Downloading.code() && task.status != Status::Resolving.code()
+            });
+        }
+        drop(manager);
         self.wake_scheduler();
         Ok(())
     }
@@ -312,6 +329,10 @@ impl Drop for Service {
         {
             tracing::error!("调度线程异常退出");
         }
+        self.torrent_poller.abort();
+        // block_in_place 可能还在处理最后一批，等它交还任务锁后再提交。
+        let _ = self.runtime.block_on(&mut self.torrent_poller);
+        self.lock_manager().flush_bt_changes();
         let runs = self.lock_manager().drain_runs();
         tracing::info!(
             running_tasks = runs.len(),

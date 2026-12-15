@@ -94,8 +94,6 @@ pub(crate) struct Task {
     pub(crate) wrapper_path: Option<PathBuf>,
     /// 按原始文件索引保存的任务文件。
     pub(crate) files: Vec<TaskFile>,
-    /// 原始文件索引对应的 BT 已校验字节数，仅在内存中维护。
-    pub(crate) bt_file_progress: Vec<u64>,
     /// 协议专用恢复数据，与文件检查点同一事务保存。
     pub(crate) extents: TaskExtents,
     /// 按进度记录的下载和上传速率集合。
@@ -124,6 +122,8 @@ pub(crate) struct Task {
     pub(crate) total_size: Option<u64>,
     /// 已下载完成的字节数，每块数据成功写入目标文件后计入。
     pub(crate) total_done: u64,
+    /// BT 文件区间采集基准，重新选择文件后重置。
+    pub(super) bt_piece_bytes: Option<u64>,
     /// 探测到的 HTTP Range 支持情况。
     pub(crate) supports_range: bool,
     /// 最近一次错误的提示文字。
@@ -148,7 +148,7 @@ impl Task {
             save_path: PathBuf::new(),
             wrapper_path: None,
             files: Vec::new(),
-            bt_file_progress: Vec::new(),
+
             extents: TaskExtents::default(),
             download_rate_history: Vec::new(),
             upload_rate_history: Vec::new(),
@@ -164,6 +164,7 @@ impl Task {
             completed_at: 0,
             total_size: None,
             total_done: 0,
+            bt_piece_bytes: None,
             supports_range: false,
             message: String::new(),
             max_rate: 0.0,
@@ -296,21 +297,32 @@ impl Task {
         }
     }
 
-    /// 只汇总当前选中文件的已校验字节，已完成文件可从持久化区间恢复。
-    pub(super) fn refresh_selected_progress(&mut self) {
-        self.total_done = self
-            .files
-            .iter()
-            .filter(|file| file.selected)
-            .filter_map(|file| self.bt_downloaded(file))
-            .sum();
+    /// 重加保留历史速度和峰值。文件区间按阈值采集，旧区间需要随本轮进度一起重置。
+    pub(super) fn reset_torrent_progress(&mut self) {
+        self.status = Status::Queued;
+        self.modified_at = now().max(self.modified_at.saturating_add(1));
+        self.completed_at = 0;
+        self.total_done = 0;
+        self.bt_piece_bytes = None;
+        self.rate = -1.0;
+        self.upload_rate = None;
+        self.message.clear();
+        for file in &mut self.files {
+            file.segments = None;
+        }
     }
 
-    fn bt_downloaded(&self, file: &TaskFile) -> Option<u64> {
-        self.bt_file_progress
-            .get(file.index as usize)
-            .map(|&bytes| file.size.map_or(bytes, |size| bytes.min(size)))
-            .or_else(|| file.downloaded_bytes())
+    /// 只汇总当前选中文件的已校验字节，已完成文件可从持久化区间恢复。
+    pub(super) fn refresh_selected_progress(&mut self) {
+        self.total_done = self.selected_bytes();
+    }
+
+    pub(super) fn selected_bytes(&self) -> u64 {
+        self.files
+            .iter()
+            .filter(|file| file.selected)
+            .filter_map(TaskFile::downloaded_bytes)
+            .sum()
     }
 
     /// 根据任务目录和已登记的相对文件路径构造实际路径。
@@ -322,9 +334,6 @@ impl Task {
     pub(super) fn file_snapshot(&self, file: &TaskFile) -> TaskFileFfi {
         let mut result = file.snapshot(&self.task_id);
         result.full_path = self.file_path(file);
-        if self.protocol == Protocol::Torrent {
-            result.downloaded = self.bt_downloaded(file);
-        }
         if self.protocol == Protocol::Http
             && (self.status == Status::Downloading || result.downloaded.is_none())
         {

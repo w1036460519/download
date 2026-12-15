@@ -38,6 +38,5 @@ CREATE TABLE IF NOT EXISTS task_extents (
     http_etag BLOB,
     http_content_length INTEGER,
     bt_resume_blob BLOB,
-    btih TEXT,
     updated_at INTEGER NOT NULL
 );

@@ -5,7 +5,7 @@ use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -17,9 +17,8 @@ use tracing::instrument::WithSubscriber;
 use super::{Manager, Task, TaskKey, TaskResult, failed, now, task_key, valid_relative};
 use crate::{
     http::{CancellationToken, Download, DownloadError, Metadata, Outcome},
-    manager::task::{Status, TorrentLocation},
+    manager::task::Status,
     task::{Protocol, TaskFile, cover},
-    torrent::{LiveTorrent, TorrentPathRequest, TorrentPlan, TorrentSource},
 };
 
 /// 占用一个并发名额的一次运行，从探测或下载开始。
@@ -31,7 +30,7 @@ pub(crate) struct Run {
     job: JoinHandle<FinishedRun>,
     /// 首次 HTTP 下载只交接元数据和路径，响应流始终由同一作业持有。
     http_path: Option<oneshot::Receiver<HttpPathRequest>>,
-    torrent_progress: Option<Arc<Mutex<LiveTorrent>>>,
+
     written: Arc<AtomicU64>,
     previous: u64,
     sampled_at: Instant,
@@ -46,11 +45,6 @@ struct HttpPathRequest {
 /// 一次后台作业的结果，交给管理器统一落库。
 pub(crate) enum FinishedRun {
     Http(Result<Outcome, DownloadError>),
-    Torrent {
-        result: TaskResult<bool>,
-        selected: Vec<u32>,
-        done: u64,
-    },
     Failed(String),
 }
 
@@ -61,11 +55,6 @@ impl Run {
     }
 
     fn cancel(&self) {
-        // 与正文放行共用锁，停止信号和放行有明确顺序。
-        let _activation = self
-            .torrent_progress
-            .as_ref()
-            .map(|live| live.lock().unwrap_or_else(|error| error.into_inner()));
         self.cancel.cancel();
     }
 
@@ -114,36 +103,8 @@ async fn first_download(
 }
 
 impl Manager {
-    /// 仅在当前为移动网络时检查移动网络下载开关。
-    fn network_allowed(&self) -> bool {
-        self.config.network_type != 2 || self.config.allow_mobile_data
-    }
-
     /// 任务调度
     pub(crate) fn schedule(&mut self, runtime: &Handle) {
-        // 处理网络策略
-        if !self.network_allowed() {
-            for (key, run) in &mut self.running {
-                if !run.requeue {
-                    tracing::info!(
-                        "网络策略限制下载，正在停止任务下载并重新排队，移动网络：{}，允许使用移动网络：{}，任务 {}",
-                        if self.config.network_type == 2 {
-                            "是"
-                        } else {
-                            "否"
-                        },
-                        if self.config.allow_mobile_data {
-                            "允许"
-                        } else {
-                            "不允许"
-                        },
-                        key.2
-                    );
-                    run.requeue();
-                }
-            }
-        }
-
         // 先收集已经结束的任务键，再移出运行记录并处理结果。
         let finished: Vec<_> = self
             .running
@@ -154,8 +115,7 @@ impl Manager {
         for key in finished {
             let run = self.running.remove(&key).expect("运行记录存在");
             // 小文件可能在首次定时采样前写完，使用本次实际新增字节和运行时长。
-            if run.torrent_progress.is_none()
-                && !run.requeue
+            if !run.requeue
                 && let Some(task) = self.tasks.get_mut(&key)
                 && task.status == Status::Downloading
                 && task.download_rate_history.is_empty()
@@ -177,19 +137,30 @@ impl Manager {
                 self.fail_run(&key, error);
             }
         }
-        self.confirm_http_paths();
-        self.confirm_torrent_paths();
-        self.sample_running();
-
-        if !self.network_allowed() {
+        // 受限时只收尾已取消的 HTTP 作业，不再采样、上报进度或启动新任务。
+        if !self.config.network_allowed() {
             return;
         }
+        self.confirm_http_paths();
+        self.advance_active_torrents();
+        self.flush_bt_changes();
+        self.sample_running();
+
         // 探测和传输都占用任务名额，零表示不限制任务数。
         let limit = self.config.max_concurrent_downloads;
         let mut available = if limit == 0 {
             usize::MAX
         } else {
-            limit.saturating_sub(self.running.len() + self.stopping.len())
+            let bt = self
+                .tasks
+                .values()
+                .filter(|task| {
+                    task.client_id == self.config.client_id
+                        && task.protocol == Protocol::Torrent
+                        && matches!(task.status, Status::Resolving | Status::Downloading)
+                })
+                .count();
+            limit.saturating_sub(self.running.len() + self.stopping.len() + bt)
         };
         if available == 0 {
             return;
@@ -198,7 +169,10 @@ impl Manager {
         let mut queued: Vec<_> = self
             .tasks
             .iter()
-            .filter(|(_, task)| task.status == Status::Queued)
+            // 本机 HTTP 和 BT 引擎共享名额，远程任务不参与调度。
+            .filter(|(_, task)| {
+                task.client_id == self.config.client_id && task.status == Status::Queued
+            })
             .map(|(key, task)| (task.created_at, key.clone()))
             .collect();
         queued.sort_unstable_by(|(a, left), (b, right)| {
@@ -210,7 +184,7 @@ impl Manager {
                 stopping=self.stopping.len(), downloaded=task.total_done, "开始调度，任务 {}", task.task_id);
             let result = match task.protocol {
                 Protocol::Http => self.start_http(runtime, task),
-                Protocol::Torrent => self.start_torrent(runtime, task),
+                Protocol::Torrent => self.start_torrent(&key, task),
             };
             match result {
                 Ok(()) => {
@@ -279,7 +253,7 @@ impl Manager {
                 requeue: false,
                 job,
                 http_path,
-                torrent_progress: None,
+
                 written,
                 previous,
                 sampled_at: Instant::now(),
@@ -289,82 +263,106 @@ impl Manager {
         Ok(())
     }
 
-    /// BT 和 HTTP 共享运行记录、并发名额和停止流程。
-    fn start_torrent(&mut self, runtime: &Handle, mut task: Task) -> TaskResult<()> {
+    /// 只有获得并发名额后才进入解析中。恢复时优先使用已验证的归档。
+    fn start_torrent(&mut self, key: &TaskKey, mut task: Task) -> TaskResult<()> {
         if task.directory.as_os_str().is_empty() {
-            return Err(failed("下载目录未解析"));
+            return Err(failed("BT 下载目录不可用"));
         }
-        let key = task_key(&task);
-        let download = self.torrent.start_task()?;
-        let needs_metadata = task.magnet_url.is_some() || task.wrapper_path.is_none();
         if task.magnet_url.is_some()
             && let Some(documents) = self.config.documents_dir()
         {
-            // 磁力任务恢复时重新核对归档，缺失或损坏时回到元数据探测。
             crate::torrent::TorrentEngine::restore_metadata(&mut task, documents);
         }
-        let source = if let Some(location) = &task.torrent_path {
-            let seed = location
-                .resolve(&self.config)
-                .ok_or_else(|| failed("无法定位归档种子"))?;
-            if task.wrapper_path.is_none() {
-                self.prepare_torrent_path(&mut task)?;
-            }
-            task.status = Status::Downloading;
-            TorrentSource::Seed(seed)
-        } else {
-            let archive = TorrentLocation::new(&task.task_id)
-                .resolve(&self.config)
-                .ok_or_else(|| failed("无法定位磁力元数据归档目录"))?;
-            task.status = Status::Resolving;
-            TorrentSource::Magnet { archive }
-        };
+        task.status = Status::Resolving;
         task.message.clear();
         task.rate = 0.0;
-        let previous = task.total_done;
-        let mut plan = TorrentPlan::from(&task);
-        if needs_metadata {
-            self.commit_run(task)?;
-        } else {
-            self.set_status(task, Status::Downloading)?;
-        }
-        let written = Arc::new(AtomicU64::new(previous));
-        let progress = Arc::clone(&written);
-        let torrent_progress = Arc::new(Mutex::new(LiveTorrent::default()));
-        let live = Arc::clone(&torrent_progress);
-        let cancel = CancellationToken::new();
-        let token = cancel.clone();
-        let job = runtime.spawn(
-            async move {
-                let result = download
-                    .run(&mut plan, token, progress.clone(), live, source)
-                    .await;
-                FinishedRun::Torrent {
-                    result,
-                    selected: plan.selected,
-                    done: progress.load(Ordering::Relaxed),
-                }
+        task.upload_rate = None;
+        self.commit_run(task)?;
+        self.advance_torrent(key)
+    }
+
+    /// 解析中的任务已占用并发名额，优先检查元数据和保存路径，不依赖原生就绪通知。
+    fn advance_active_torrents(&mut self) {
+        let resolving: Vec<_> = self
+            .tasks
+            .values()
+            .filter(|task| {
+                task.client_id == self.config.client_id
+                    && task.protocol == Protocol::Torrent
+                    && task.status == Status::Resolving
+            })
+            .map(task_key)
+            .collect();
+        for key in resolving {
+            if let Err((_, reason)) = self.advance_torrent(&key) {
+                self.fail_run(&key, reason);
             }
-            .with_subscriber(crate::logging::dispatch()),
+        }
+    }
+
+    /// 仅在网络由放行变为禁止时执行一次。用户暂停的任务不重新入队。
+    pub(super) fn suspend_transfers(&mut self) -> TaskResult<()> {
+        self.torrent.pause_all()?;
+        for run in self.running.values_mut() {
+            run.requeue();
+        }
+        let active: Vec<_> = self
+            .tasks
+            .values()
+            .filter(|task| {
+                task.client_id == self.config.client_id
+                    && task.protocol == Protocol::Torrent
+                    && matches!(task.status, Status::Resolving | Status::Downloading)
+            })
+            .map(task_key)
+            .collect();
+        tracing::info!(
+            http = self.running.len(),
+            bt = active.len(),
+            "当前为移动网络且禁止使用流量，停止传输和进度上报，活动任务重新排队"
         );
-        self.running.insert(
-            key,
-            Run {
-                cancel,
-                requeue: false,
-                http_path: None,
-                job,
-                torrent_progress: Some(torrent_progress),
-                written,
-                previous,
-                sampled_at: Instant::now(),
-                history_at: None,
-            },
-        );
+        for key in active {
+            if let Err((_, reason)) =
+                self.finish_transfer(self.tasks[&key].clone(), Some(Status::Queued))
+            {
+                self.fail_run(&key, reason);
+            }
+        }
         Ok(())
     }
 
-    /// 先为文件清单分配落盘路径，再由调用方落库并启动正文下载。
+    /// 同一任务的进度与文件区间在同一事务中提交，再发布最新快照。
+    pub(crate) fn flush_bt_changes(&mut self) {
+        for (key, indices) in std::mem::take(&mut self.bt_changes) {
+            let Some(task) = self.tasks.get(&key) else {
+                continue;
+            };
+            // 首次同步文件时完整保存，下载中的例行采样仅写变化的区间。
+            let result = if task.status == Status::Downloading {
+                self.store.save_bt_progress(task, &indices)
+            } else {
+                self.store.save(task)
+            };
+            if let Err(error) = result {
+                tracing::error!(%error,"保存 BT 变更失败，任务 {}",key.2);
+                self.bt_changes.insert(key, indices);
+                continue;
+            }
+            self.emit_task_change(task, false);
+        }
+    }
+
+    /// 暂停后不保留原生句柄，下一次调度会重新校验文件。
+    pub(super) fn pause_torrent(&mut self, task: Task) -> TaskResult<()> {
+        self.torrent.pause(&task)?;
+        let key = task_key(&task);
+        self.finish_transfer(task, Some(Status::Paused))
+            .inspect_err(|(_, reason)| {
+                self.fail_run(&key, reason.clone());
+            })
+    }
+
+    /// 首次确认下载路径。之后重新调度继续使用已持久化的目录。
     pub(super) fn prepare_torrent_path(&self, task: &mut Task) -> TaskResult<()> {
         if task.directory.as_os_str().is_empty() {
             return Err(failed("下载目录不可用"));
@@ -426,8 +424,12 @@ impl Manager {
     /// 父目录已被占用时，给子文件追加编号也无法解决冲突。
     fn check_download_root(&self, directory: &Path) -> TaskResult<()> {
         if self.tasks.values().any(|other| {
-            !other.directory.as_os_str().is_empty()
-                && other.wrapper_path.as_ref().is_some_and(|p| !p.as_os_str().is_empty())
+            other.client_id == self.config.client_id
+                && !other.directory.as_os_str().is_empty()
+                && other
+                    .wrapper_path
+                    .as_ref()
+                    .is_some_and(|p| !p.as_os_str().is_empty())
                 && directory.starts_with(&other.directory)
         }) {
             return Err(super::input("所选目录位于其他未完成任务的包装目录内"));
@@ -439,7 +441,8 @@ impl Manager {
     fn download_path_reserved(&self, path: &Path) -> bool {
         let overlaps = |saved: &Path| saved.starts_with(path) || path.starts_with(saved);
         self.tasks.values().any(|other| {
-            if other.directory.as_os_str().is_empty()
+            if other.client_id != self.config.client_id
+                || other.directory.as_os_str().is_empty()
                 || (other.protocol == Protocol::Torrent && other.wrapper_path.is_none())
             {
                 return false;
@@ -519,75 +522,12 @@ impl Manager {
         Ok(path)
     }
 
-    /// 接收磁力元数据，先持久化文件与路径，再允许原句柄切换存储。
-    fn confirm_torrent_paths(&mut self) {
-        let requests: Vec<_> = self
-            .running
-            .iter()
-            .filter_map(|(key, run)| {
-                if run.cancel.is_cancelled() {
-                    return None;
-                }
-                let live = run.torrent_progress.as_ref()?;
-                let mut live = live.lock().unwrap_or_else(|error| error.into_inner());
-                live.path_request
-                    .take()
-                    .map(|request| (key.clone(), request))
-            })
-            .collect();
-        for (
-            key,
-            TorrentPathRequest {
-                name,
-                files,
-                archived,
-                reply,
-            },
-        ) in requests
-        {
-            if reply.is_closed() {
-                continue;
-            }
-            let result = (|| {
-                let mut task = self
-                    .tasks
-                    .get(&key)
-                    .cloned()
-                    .ok_or_else(|| failed("磁力任务不存在"))?;
-                // 恢复时保留数据库中的选中文件及其分片。
-                if task.files.is_empty() {
-                    task.name = name;
-                    task.files = files;
-                    task.total_size = Some(
-                        task.files
-                            .iter()
-                            .filter(|f| f.selected)
-                            .filter_map(|f| f.size)
-                            .sum(),
-                    );
-                }
-                if archived {
-                    task.torrent_path = Some(TorrentLocation::new(&task.task_id));
-                }
-                if task.wrapper_path.is_none() {
-                    self.prepare_torrent_path(&mut task)?;
-                }
-                let plan = TorrentPlan::from(&task);
-                self.commit_run(task)?;
-                Ok(plan)
-            })();
-            let _ = reply.send(result);
-        }
-    }
-
-    /// 每个任务至少间隔 250 毫秒采样。实时进度只更新内存并推送给 App。
     fn sample_running(&mut self) {
         for (key, run) in &mut self.running {
             if run.requeue || run.http_path.is_some() {
                 continue;
             }
             let Run {
-                torrent_progress,
                 written,
                 previous,
                 sampled_at,
@@ -601,37 +541,13 @@ impl Manager {
                 continue;
             };
             let bytes = written.load(Ordering::Relaxed);
-            let mut rate = bytes.saturating_sub(*previous) as f64 / elapsed;
-            let mut upload = None;
+            let rate = bytes.saturating_sub(*previous) as f64 / elapsed;
             *previous = bytes;
             *sampled_at = Instant::now();
-            let mut state_changed = false;
-            if let Some(live) = torrent_progress {
-                let mut live = live.lock().unwrap_or_else(|error| error.into_inner());
-                // BT 校验旧文件也会增加完成字节数，实际传输速率以 libtorrent 为准。
-                let (down, up) = live.rates.unwrap_or_default();
-                rate = down;
-                upload = Some(up);
-                if let Some(files) = live.file_progress.take() {
-                    task.bt_file_progress = files;
-                }
-                if std::mem::take(&mut live.started) {
-                    task.status = Status::Downloading;
-                    state_changed = true;
-                }
-            }
-            if task.total_done == bytes
-                && task.rate == rate
-                && task.upload_rate == upload
-                && !state_changed
-            {
+            if task.total_done == bytes && task.rate == rate {
                 continue;
             }
             task.rate = rate;
-            task.upload_rate = upload;
-            if let Some(up) = upload {
-                task.max_upload_rate = Some(task.max_upload_rate.unwrap_or_default().max(up));
-            }
             task.max_rate = task.max_rate.max(rate);
             task.total_done = bytes;
             task.modified_at = now().max(task.modified_at.saturating_add(1));
@@ -654,9 +570,14 @@ impl Manager {
     pub(crate) fn take_run(
         &mut self,
         params: &crate::task::TaskParams,
+        delete: bool,
     ) -> TaskResult<Option<(TaskKey, Run)>> {
         let key = self.operation_key(params)?;
         Ok(self.running.remove(&key).map(|run| {
+            // 仅等待 HTTP 退出时需要对其他调用标记删除中，不写入数据库。
+            if delete && let Some(task) = self.tasks.get_mut(&key) {
+                task.status = Status::Deleting;
+            }
             run.cancel();
             self.stopping.insert(key.clone());
             (key, run)
@@ -679,7 +600,13 @@ impl Manager {
         stop: Option<Status>,
     ) -> TaskResult<()> {
         self.stopping.remove(key);
-        let Some(current) = self.tasks.get(key).cloned() else {
+        // 删除只等待写盘退出，不能再发布暂停、完成或错误。
+        let Some(current) = self
+            .tasks
+            .get(key)
+            .filter(|task| task.status != Status::Deleting)
+            .cloned()
+        else {
             return Ok(());
         };
         match finished {
@@ -717,44 +644,6 @@ impl Manager {
                 task.restore_parts();
                 self.finish_transfer(task, stop)
             }
-            FinishedRun::Torrent {
-                result,
-                selected,
-                done,
-            } => {
-                let mut task = current;
-                // 运行期间可能重新添加了同一任务，旧作业不能替新选择宣告完成。
-                let changed = task
-                    .files
-                    .iter()
-                    .filter(|f| f.selected)
-                    .map(|f| f.index)
-                    .ne(selected);
-                if changed {
-                    task.status = Status::Queued;
-                    task.refresh_selected_progress();
-                } else {
-                    task.total_done = done;
-                    match result {
-                        Ok(true) => {
-                            task.status = Status::Completed;
-                            task.bt_file_progress.clear();
-                            for file in task.files.iter_mut().filter(|file| file.selected) {
-                                file.segments = file
-                                    .size
-                                    .map(|size| cover(size, std::iter::once(0..size).collect()));
-                            }
-                        }
-                        Ok(false) => task.status = Status::Paused,
-                        Err((_, error)) => {
-                            tracing::warn!(%error, "BT 下载失败，任务 {}", task.task_id);
-                            task.status = Status::Error;
-                            task.message = error;
-                        }
-                    }
-                }
-                self.finish_transfer(task, stop)
-            }
             FinishedRun::Failed(message) => {
                 if let Some(status) = stop {
                     tracing::warn!(%message, "作业停止时发生异常，任务 {}", key.2);
@@ -767,7 +656,11 @@ impl Manager {
     }
 
     /// 正文已写完时优先保留完成状态，避免同时收到暂停而丢失结果。
-    fn finish_transfer(&mut self, mut task: Task, stop: Option<Status>) -> TaskResult<()> {
+    pub(super) fn finish_transfer(
+        &mut self,
+        mut task: Task,
+        stop: Option<Status>,
+    ) -> TaskResult<()> {
         if task.status == Status::Completed {
             task.completed_at = now();
             // HTTP 在填充未知文件大小之前归档。没有进度刻度时保留实时曲线。
@@ -779,19 +672,25 @@ impl Manager {
             task.message.clear();
         }
         task.rate = -1.0;
+        task.upload_rate = None;
         self.commit_run(task)
     }
 
     /// 先持久化再发布，完成的任务从调度内存中移除。
-    fn commit_run(&mut self, mut task: Task) -> TaskResult<()> {
+    pub(super) fn commit_run(&mut self, mut task: Task) -> TaskResult<()> {
         task.modified_at = now().max(task.modified_at.saturating_add(1));
         self.store.save(&task).inspect_err(|error|{
             tracing::error!(operation="save_task",status=?task.status,?error,"任务写入 SQLite 失败，任务 {}",task.task_id);
         }).map_err(failed)?;
         let key = task_key(&task);
-        if self.tasks.get(&key).is_none_or(|old| old.status != task.status) {
+        if self
+            .tasks
+            .get(&key)
+            .is_none_or(|old| old.status != task.status)
+        {
             tracing::info!(status = ?task.status, total_done = task.total_done, total_size = ?task.total_size, "调度状态已保存，任务 {}", task.task_id);
         }
+        self.bt_changes.remove(&key);
         self.emit_task_change(&task, false);
         if task.status == Status::Completed {
             self.tasks.remove(&key);
@@ -806,9 +705,16 @@ impl Manager {
         let Some(mut task) = self.tasks.get(key).cloned() else {
             return;
         };
+        if task.protocol == Protocol::Torrent {
+            // 丢弃异常句柄，用户主动重试时重新加载，避免重复返回相同的原生错误。
+            if let Err((_, reason)) = self.torrent.pause(&task) {
+                tracing::error!(%reason,"清理异常 BT 任务失败，任务 {}",task.task_id);
+            }
+            task.upload_rate = None;
+        }
         task.status = Status::Error;
         task.rate = -1.0;
-        tracing::warn!(operation = "schedule_download", code = 5_u8, error = %error, "任务 {}", key.2);
+        tracing::warn!(operation = "fail_run", code = 5_u8, error = %error, "任务 {}", key.2);
         task.message = error;
         if let Err((_, error)) = self.commit_run(task.clone()) {
             tracing::error!(operation = "save_download_error", code = 5_u8, error = %error, "任务 {}", key.2);

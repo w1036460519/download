@@ -22,18 +22,21 @@ fn main() {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("vcpkg_installed"))
         .join(&triplet);
-    let local = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap())
-        .join("../../self/download/download_wrapper");
+    let project = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    let local = project.join("../../self/download/download_wrapper");
+    // 本机按架构安装的 libtorrent 独立于旧 wrapper，cargo clean 不会移除它。
+    let mut prebuilt = project.join("../tools/libtorrent").join(&triplet);
+    if !prebuilt.join("include/libtorrent/version.hpp").is_file() {
+        prebuilt = local.join("build-libtorrent/macos-universal");
+    }
     let manual = env::var_os("LIBTORRENT_DIR").map(PathBuf::from);
     let adjacent = install_root.is_none()
         && target.ends_with("-apple-darwin")
         && !installed.join("include/libtorrent/version.hpp").is_file()
-        && local
-            .join("build-libtorrent/macos-universal/include/libtorrent/version.hpp")
-            .is_file();
+        && prebuilt.join("include/libtorrent/version.hpp").is_file();
     let torrent = manual.clone().unwrap_or_else(|| {
         if adjacent {
-            local.join("build-libtorrent/macos-universal")
+            prebuilt
         } else {
             installed.clone()
         }
@@ -48,6 +51,10 @@ fn main() {
             }
         });
 
+    println!(
+        "cargo:rerun-if-changed={}",
+        torrent.join("include/libtorrent/version.hpp").display()
+    );
     assert!(
         torrent.join("include/libtorrent/version.hpp").is_file(),
         "libtorrent headers not found for {target} ({triplet}) at {}. Install vcpkg dependencies or set LIBTORRENT_DIR.",
@@ -90,7 +97,7 @@ fn main() {
     if target.ends_with("-msvc") {
         build.flag("/EHsc");
     }
-    build.compile("dw_torrent_metadata");
+    build.compile("torrent_metadata");
 
     for dir in [&torrent, &deps] {
         println!(
