@@ -94,7 +94,7 @@ impl HttpEngine {
     /// 创建可入队的 HTTP 任务。添加时即使离线也可成功。
     pub(crate) fn draft_task(
         params: &crate::task::TaskParams,
-    ) -> Result<crate::manager::task::Task, DownloadError> {
+    ) -> Result<crate::task::Task, DownloadError> {
         let id = params
             .task_id
             .as_ref()
@@ -110,10 +110,10 @@ impl HttpEngine {
             .filter(|value| !value.is_empty())
             .unwrap_or("download")
             .to_owned();
-        Ok(crate::manager::task::Task::draft(
+        Ok(crate::task::Task::draft(
             params,
             crate::task::Protocol::Http,
-            id.clone(),
+            url.into(),
             name,
         ))
     }
@@ -122,7 +122,7 @@ impl HttpEngine {
     pub(crate) async fn parse_task(
         &self,
         params: &crate::task::TaskParams,
-    ) -> Result<crate::manager::task::Task, DownloadError> {
+    ) -> Result<crate::task::Task, DownloadError> {
         let mut task = Self::draft_task(params)?;
         let url = Url::parse(&task.task_id)
             .map_err(|_| DownloadError::InvalidResponse("无效 HTTP 下载地址"))?;

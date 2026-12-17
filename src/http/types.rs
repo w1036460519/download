@@ -12,6 +12,13 @@ pub enum DownloadError {
     InvalidResponse(&'static str),
     HttpStatus(StatusCode),
     Worker(tokio::task::JoinError),
+    UnexpectedEof,
+    Checkpoint(String),
+    /// 网络中断后，只有已同步且版本仍然可信的文件区间可以复用。
+    Interrupted {
+        source: Box<DownloadError>,
+        checkpoint: Box<Checkpoint>,
+    },
     Cancelled,
 }
 
@@ -24,11 +31,25 @@ impl std::fmt::Display for DownloadError {
             Self::InvalidResponse(reason) => f.write_str(reason),
             Self::HttpStatus(status) => write!(f, "HTTP 响应失败: {status}"),
             Self::Worker(e) => write!(f, "下载任务异常: {e}"),
+            Self::UnexpectedEof => f.write_str("下载正文提前结束"),
+            Self::Checkpoint(message) => write!(f, "断点保存失败：{message}"),
+            Self::Interrupted { source, .. } => source.fmt(f),
             Self::Cancelled => f.write_str("下载已取消"),
         }
     }
 }
 impl DownloadError {
+    pub(super) fn retryable(&self) -> bool {
+        matches!(self, Self::Network(_) | Self::UnexpectedEof)
+    }
+
+    pub fn checkpoint(&self) -> Option<&Checkpoint> {
+        match self {
+            Self::Interrupted { checkpoint, .. } => Some(checkpoint),
+            _ => None,
+        }
+    }
+
     /// 仅用于任务诊断和日志，保留底层连接、证书或读写失败原因。
     pub(crate) fn diagnostic(&self) -> String {
         match self {
@@ -36,12 +57,23 @@ impl DownloadError {
                 "HTTP 请求失败: {}",
                 super::protocol::network_causes(error).join(" -> ")
             ),
+            Self::Interrupted { source, .. } => source.diagnostic(),
             _ => self.to_string(),
         }
     }
 }
 
-impl std::error::Error for DownloadError {}
+impl std::error::Error for DownloadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Interrupted { source, .. } => Some(source),
+            Self::Network(error) => Some(error),
+            Self::Disk(error) => Some(error),
+            Self::Worker(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 impl From<reqwest::Error> for DownloadError {
     /// 把请求或读取响应时的错误转换为下载网络错误。
     fn from(e: reqwest::Error) -> Self {

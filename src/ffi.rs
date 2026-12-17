@@ -10,10 +10,12 @@ use std::{
 };
 
 use crate::{
+    config::Config,
+    error::{TaskError, TaskResult},
     logging,
-    manager::{Config, TaskResult},
     service::{ProgressCallback, Service, response::ApiResponse},
-    task::{TaskFfi, TaskParams},
+    task::TaskParams,
+    transfer::TaskFfi,
 };
 
 // 生命周期使用写锁，普通调用共享读锁。
@@ -49,7 +51,7 @@ fn run_response<T: serde::Serialize>(
                 .or_else(|| payload.downcast_ref::<&str>().copied())
                 .unwrap_or("未知 panic");
             logging::with_logging(|| tracing::error!(operation, reason, "FFI 调用异常"));
-            Err((1, "下载器内部异常".into())).into()
+            Err(TaskError::Service("下载器内部异常".into())).into()
         }
     };
     logging::with_logging(|| {
@@ -66,20 +68,23 @@ fn run_response<T: serde::Serialize>(
 fn service() -> TaskResult<RwLockReadGuard<'static, Option<Service>>> {
     let guard = SERVICE
         .read()
-        .map_err(|_| (1, "下载服务锁异常".to_owned()))?;
+        .map_err(|_| TaskError::Service("下载服务锁异常".to_owned()))?;
     if guard.is_none() {
-        return Err((1, "下载器未初始化".into()));
+        return Err(TaskError::Service("下载器未初始化".into()));
     }
     Ok(guard)
 }
 
+/// # Safety
+/// 参数可为空指针，否则须为以 NUL 结尾的 UTF-8 JSON，调用返回前保持可读且不被修改。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn init(config: *const c_char) -> *mut c_char {
     run("init", true, || {
+        // SAFETY: 调用方保证非空参数在调用期间为有效 C 字符串，反序列化后不保留指针。
         let config: Config = unsafe { types::request(config)? };
         let mut guard = SERVICE
             .write()
-            .map_err(|_| (1, "下载服务锁异常".to_owned()))?;
+            .map_err(|_| TaskError::Service("下载服务锁异常".to_owned()))?;
         if let Some(service) = guard.as_ref() {
             // Flutter 热重启会重建 Dart isolate，原生服务和调度线程仍在运行。
             // 先注销旧回调并丢弃未领取的批次，避免更新配置唤醒调度后推送到旧地址。
@@ -97,9 +102,12 @@ pub unsafe extern "C" fn init(config: *const c_char) -> *mut c_char {
     })
 }
 
+/// # Safety
+/// 参数可为空指针，否则须为以 NUL 结尾的 UTF-8 JSON，调用返回前保持可读且不被修改。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn set_config(config: *const c_char) -> *mut c_char {
     run("set_config", true, || {
+        // SAFETY: 调用方保证非空参数在调用期间为有效 C 字符串，反序列化后不保留指针。
         let config: Config = unsafe { types::request(config)? };
         service()?
             .as_ref()
@@ -123,8 +131,11 @@ pub extern "C" fn destroy() {
     });
 }
 
+/// # Safety
+/// 只接受空指针或本库返回的原始结果指针，调用前须已结束读取，同一个结果只能释放一次。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn release_task_result(result: *mut c_char) {
+    // SAFETY: 由调用方归还本库分配的结果，交给原分配器释放一次。
     unsafe { types::free_result(result) };
 }
 
@@ -135,6 +146,7 @@ unsafe fn call_task<T: serde::Serialize>(
     operation: impl FnOnce(&Service, TaskParams) -> TaskResult<T>,
 ) -> *mut c_char {
     run(name, audit_success, || {
+        // SAFETY: 调用方保证非空参数在调用期间为有效 C 字符串，反序列化后不保留指针。
         let params = unsafe { types::request(params)? };
         let guard = service()?;
         let service = guard.as_ref().expect("服务已初始化");
@@ -142,42 +154,60 @@ unsafe fn call_task<T: serde::Serialize>(
     })
 }
 
+/// # Safety
+/// 参数可为空指针，否则须为以 NUL 结尾的 UTF-8 JSON，调用返回前保持可读且不被修改。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn add_task(params: *const c_char) -> *mut c_char {
+    // SAFETY: 沿用入口的 JSON 字符串约定，call_task 在返回前完成读取。
     unsafe { call_task("add_task", true, params, Service::add_task) }
 }
 
+/// # Safety
+/// 参数可为空指针，否则须为以 NUL 结尾的 UTF-8 JSON，调用返回前保持可读且不被修改。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pause_task(params: *const c_char) -> *mut c_char {
+    // SAFETY: 沿用入口的 JSON 字符串约定，call_task 在返回前完成读取。
     unsafe { call_task("pause_task", true, params, Service::pause_task) }
 }
 
+/// # Safety
+/// 参数可为空指针，否则须为以 NUL 结尾的 UTF-8 JSON，调用返回前保持可读且不被修改。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn resume_task(params: *const c_char) -> *mut c_char {
+    // SAFETY: 沿用入口的 JSON 字符串约定，call_task 在返回前完成读取。
     unsafe { call_task("resume_task", true, params, Service::resume_task) }
 }
 
+/// # Safety
+/// 参数可为空指针，否则须为以 NUL 结尾的 UTF-8 JSON，调用返回前保持可读且不被修改。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn delete_task(params: *const c_char) -> *mut c_char {
+    // SAFETY: 沿用入口的 JSON 字符串约定，call_task 在返回前完成读取。
     unsafe { call_task("delete_task", true, params, Service::delete_task) }
 }
 
+/// # Safety
+/// 参数可为空指针，否则须为以 NUL 结尾的 UTF-8 JSON，调用返回前保持可读且不被修改。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn get_task(params: *const c_char) -> *mut c_char {
+    // SAFETY: 沿用入口的 JSON 字符串约定，call_task 在返回前完成读取。
     unsafe { call_task("get_task", false, params, Service::get_task) }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn list_tasks(_request: *const c_char) -> *mut c_char {
+pub extern "C" fn list_tasks(_request: *const c_char) -> *mut c_char {
     run("list_tasks", false, || {
         let tasks = service()?.as_ref().expect("服务已初始化").list_tasks()?;
         Ok(tasks)
     })
 }
 
+/// # Safety
+/// 参数可为空指针，否则须为以 NUL 结尾的 UTF-8 JSON，调用返回前保持可读且不被修改。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn parse_task(params: *const c_char) -> *mut c_char {
     run_response("parse_task", true, || {
+        // SAFETY: 调用方保证非空参数在调用期间为有效 C 字符串，反序列化后不保留指针。
         let params = unsafe { types::request(params)? };
         let parse = {
             let guard = service()?;
@@ -190,6 +220,8 @@ pub unsafe extern "C" fn parse_task(params: *const c_char) -> *mut c_char {
     })
 }
 
+/// # Safety
+/// 参数可为空指针，否则须为以 NUL 结尾的 UTF-8 JSON，调用返回前保持可读且不被修改。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn get_files(directory: *const c_char) -> *mut c_char {
     run("get_files", false, || {
@@ -197,6 +229,7 @@ pub unsafe extern "C" fn get_files(directory: *const c_char) -> *mut c_char {
         struct Request {
             directory: String,
         }
+        // SAFETY: 调用方保证非空参数在调用期间为有效 C 字符串，反序列化后不保留指针。
         let request: Request = unsafe { types::request(directory)? };
         let files = service()?
             .as_ref()
@@ -232,187 +265,4 @@ pub extern "C" fn claim_task_event(batch_id: u64, json: *mut c_char) -> *mut c_c
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::{
-        ffi::{CStr, CString},
-        ptr,
-        sync::{
-            Mutex,
-            mpsc::{self, Sender},
-        },
-        time::Duration,
-    };
-
-    static WAKES: Mutex<Option<Sender<(u64, usize)>>> = Mutex::new(None);
-    extern "C" fn on_push(id: u64, json: *mut c_char) {
-        if let Some(sender) = WAKES.lock().unwrap().as_ref() {
-            let _ = sender.send((id, json as usize));
-        }
-    }
-
-    #[test]
-    fn task_operations_return_status_and_publish_changes() {
-        let (sender, wakes) = mpsc::channel();
-        *WAKES.lock().unwrap() = Some(sender);
-        let temp = tempfile::tempdir().unwrap();
-        let config = CString::new(
-            serde_json::json!({
-                "client_id": "test", "document_path": temp.path(), "dl_rate_limit": 0,
-                "max_concurrent_downloads": 5, "max_retries": 2, "network_type": 2,
-                "allow_mobile_data": false
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let params = CString::new(serde_json::json!({"app_id":"test","task_id":"https://example.invalid/file","protocol":"http","save_path":temp.path().join("download")}).to_string()).unwrap();
-        let read = |result: *mut c_char| {
-            let parsed = serde_json::from_slice::<serde_json::Value>(
-                unsafe { CStr::from_ptr(result) }.to_bytes(),
-            );
-            unsafe { release_task_result(result) };
-            parsed.unwrap()
-        };
-        unsafe {
-            assert_eq!(read(init(config.as_ptr()))["code"], 0);
-            set_progress_callback(Some(on_push));
-            let mut changes = Vec::new();
-            for call in [
-                add_task as unsafe extern "C" fn(_) -> _,
-                pause_task,
-                resume_task,
-            ] {
-                let result = read(call(params.as_ptr()));
-                assert_eq!(
-                    result,
-                    serde_json::json!({"code": 0, "msg": "", "data": null})
-                );
-                // 每次操作后及时领取，验证单次状态变化。
-                let (id, address) = wakes.recv_timeout(Duration::from_secs(2)).unwrap();
-                let pointer = address as *mut c_char;
-                let owned = claim_task_event(id, pointer);
-                assert_eq!(owned, pointer);
-                assert!(claim_task_event(id, pointer).is_null());
-                changes.extend(read(owned)["data"].as_array().unwrap().iter().cloned());
-            }
-            assert_eq!(
-                changes
-                    .iter()
-                    .map(|task| task["status"].as_u64().unwrap())
-                    .collect::<Vec<_>>(),
-                [4, 1, 4]
-            );
-            assert!(
-                changes
-                    .iter()
-                    .all(|task| task["task_id"] == "https://example.invalid/file")
-            );
-            assert_eq!(read(add_task(params.as_ptr()))["code"], 0);
-            assert_eq!(read(resume_task(params.as_ptr()))["code"], 0);
-            assert_eq!(read(get_task(params.as_ptr()))["data"]["protocol"], "http");
-            assert!(wakes.try_recv().is_err());
-            // 第一批尚未领取时，后续多次变更合并为最新状态。
-            assert_eq!(read(pause_task(params.as_ptr()))["code"], 0);
-            let (id, address) = wakes.recv_timeout(Duration::from_secs(2)).unwrap();
-            for call in [
-                resume_task as unsafe extern "C" fn(_) -> _,
-                pause_task,
-                resume_task,
-            ] {
-                assert_eq!(read(call(params.as_ptr()))["code"], 0);
-            }
-            assert_eq!(
-                read(claim_task_event(id, address as *mut c_char))["data"][0]["status"],
-                1
-            );
-            let (id, address) = wakes.recv_timeout(Duration::from_secs(2)).unwrap();
-            let batch = read(claim_task_event(id, address as *mut c_char));
-            assert_eq!(batch["data"].as_array().unwrap().len(), 1);
-            assert_eq!(batch["data"][0]["status"], 4);
-            assert_eq!(
-                read(delete_task(params.as_ptr())),
-                serde_json::json!({"code": 0, "msg": "", "data": null})
-            );
-            let (id, address) = wakes.recv_timeout(Duration::from_secs(2)).unwrap();
-            let pointer = address as *mut c_char;
-            let owned = claim_task_event(id, pointer);
-            assert_eq!(owned, pointer);
-            assert_eq!(read(owned)["data"][0]["deleted"], true);
-
-            assert_eq!(read(add_task(params.as_ptr()))["code"], 0);
-            let (id, address) = wakes.recv_timeout(Duration::from_secs(2)).unwrap();
-            // 模拟热重启，旧批次失效，任务保留，新订阅仍能接收变更。
-            let mut updated: serde_json::Value = serde_json::from_slice(config.as_bytes()).unwrap();
-            updated["max_retries"] = 3.into();
-            let updated = CString::new(updated.to_string()).unwrap();
-            assert_eq!(read(init(updated.as_ptr()))["code"], 0);
-            assert!(claim_task_event(id, address as *mut c_char).is_null());
-            assert_eq!(read(get_task(params.as_ptr()))["code"], 0);
-            set_progress_callback(Some(on_push));
-            assert_eq!(read(pause_task(params.as_ptr()))["code"], 0);
-            let (id, address) = wakes.recv_timeout(Duration::from_secs(2)).unwrap();
-            assert_eq!(
-                read(claim_task_event(id, address as *mut c_char))["data"][0]["status"],
-                1
-            );
-            set_progress_callback(None);
-            assert_eq!(read(delete_task(params.as_ptr()))["code"], 0);
-            assert_ne!(read(get_task(params.as_ptr()))["code"], 0);
-            assert_eq!(read(list_tasks(ptr::null()))["code"], 0);
-            assert_eq!(read(add_task(ptr::null()))["code"], 3);
-            let invalid = read(add_task(
-                c"{\"app_id\":\"test\",\"protocol\":\"https://example.invalid/raw-error\"}"
-                    .as_ptr(),
-            ));
-            assert_eq!(invalid["code"], 3);
-            assert!(invalid["data"].is_null());
-            assert!(invalid["msg"].as_str().is_some_and(|msg| !msg.is_empty()));
-            assert_eq!(read(list_tasks(ptr::null()))["data"], serde_json::json!([]));
-        }
-        destroy();
-        let directory = temp.path().join("application/logs");
-        let file = std::fs::read_dir(directory)
-            .unwrap()
-            .map(|entry| entry.unwrap())
-            .find(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with(logging::PREFIX)
-            })
-            .unwrap();
-        let log = std::fs::read_to_string(file.path()).unwrap();
-        let entries: Vec<serde_json::Value> = log
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert!(
-            entries
-                .iter()
-                .any(|entry| entry["operation"] == "pause_task" && entry["code"] == 0)
-        );
-        assert!(
-            entries
-                .iter()
-                .any(|entry| entry["operation"] == "add_task" && entry["code"] == 3)
-        );
-        assert!(entries.iter().all(|entry| {
-            let fields = entry.as_object().unwrap();
-            ["app_id", "task_id", "remote_host"]
-                .iter()
-                .all(|field| !fields.contains_key(*field))
-        }));
-        assert!(entries.iter().all(|entry| {
-            entry["timestamp"].as_str().is_some_and(|time| {
-                chrono::NaiveDateTime::parse_from_str(time, "%Y-%m-%d %H:%M:%S").is_ok()
-            })
-        }));
-        assert!(entries.iter().any(|entry| {
-            entry["operation"] == "add_task"
-                && entry["message"]
-                    .as_str()
-                    .is_some_and(|message| message.contains("https://example.invalid/raw-error"))
-        }));
-        *WAKES.lock().unwrap() = None;
-    }
-}
+mod tests;

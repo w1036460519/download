@@ -2,9 +2,12 @@ use std::{
     fs,
     io::{BufRead, BufReader, Write},
     net::{TcpListener, TcpStream},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 use download::http::{CancellationToken, Download, HttpEngine, Outcome};
@@ -60,25 +63,27 @@ async fn sequential_and_ranged_pause_resume() {
     let ranges = Arc::new(Mutex::new(Vec::new()));
     let served = bytes.clone();
     let observed = ranges.clone();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let stop = shutdown.clone();
     let server = thread::spawn(move || {
+        let mut workers = Vec::new();
         for socket in listener.incoming().map_while(Result::ok) {
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
             let data = served.clone();
             let ranges = observed.clone();
-            thread::spawn(move || {
+            workers.push(thread::spawn(move || {
                 let _ = respond(socket, &data, &ranges);
-            });
+            }));
+        }
+        for worker in workers {
+            worker.join().unwrap();
         }
     });
 
-    let path = std::env::temp_dir().join(format!(
-        "qingqu-http-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir(&path).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path();
     let sequential = path.join("sequential");
     let ranged = path.join("ranged");
     let engine = HttpEngine::new(4).unwrap();
@@ -157,8 +162,10 @@ async fn sequential_and_ranged_pause_resume() {
             .iter()
             .any(|offset| offset % (4 * 1024 * 1024) != 0)
     );
-    fs::remove_dir_all(path).unwrap();
-    drop(server);
+    // 唤醒阻塞在 accept 的测试服务，回收所有本地连接线程。
+    shutdown.store(true, Ordering::Release);
+    TcpStream::connect(address).unwrap();
+    server.join().unwrap();
 }
 
 /// 在 RustRover 中单独运行这个测试。更换链接时只需修改下面的 url。

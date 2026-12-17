@@ -3,8 +3,9 @@
 use serde::Serialize;
 
 use crate::{
-    manager::{TaskResult, task::Task},
-    task::TaskFileFfi,
+    error::{TaskError, TaskResult},
+    task::Task,
+    transfer::TaskFileFfi,
 };
 
 #[derive(Serialize)]
@@ -50,9 +51,13 @@ impl<T> From<TaskResult<T>> for ApiResponse<T> {
                 msg: String::new(),
                 data: Some(data),
             },
-            Err((code, msg)) => Self {
-                code,
-                msg,
+            Err(error) => Self {
+                code: match error {
+                    TaskError::Service(_) => 1,
+                    TaskError::InvalidInput(_) => 3,
+                    TaskError::NotFound | TaskError::Failed(_) => 5,
+                },
+                msg: error.to_string(),
                 data: None,
             },
         }
@@ -62,5 +67,27 @@ impl<T> From<TaskResult<T>> for ApiResponse<T> {
 impl<T> ApiResponse<T> {
     pub fn error(&self) -> Option<(u8, &str)> {
         (self.code != 0).then_some((self.code, self.msg.as_str()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_keep_the_app_contract() {
+        for (error, code) in [
+            (TaskError::Service("服务错误".into()), 1),
+            (TaskError::InvalidInput("参数错误".into()), 3),
+            (TaskError::Failed("操作失败".into()), 5),
+            (TaskError::NotFound, 5),
+        ] {
+            let message = error.to_string();
+            let response: ApiResponse<()> = Err(error).into();
+            assert_eq!(
+                serde_json::to_value(response).unwrap(),
+                serde_json::json!({"code":code, "msg":message, "data":null})
+            );
+        }
     }
 }

@@ -4,8 +4,8 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
-    sync::atomic::{AtomicBool, Ordering},
-    time::Instant,
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    time::{Duration, Instant},
 };
 
 fn response(mut socket: TcpStream, data: &[u8]) -> std::io::Result<()> {
@@ -29,7 +29,20 @@ fn response(mut socket: TcpStream, data: &[u8]) -> std::io::Result<()> {
 }
 
 fn wait_status(service: &Service, params: &TaskParams, status: Status) -> TaskFfi {
-    let deadline = Instant::now() + Duration::from_secs(8);
+    wait_until(
+        service,
+        params,
+        status,
+        Instant::now() + Duration::from_secs(10),
+    )
+}
+
+fn wait_until(
+    service: &Service,
+    params: &TaskParams,
+    status: Status,
+    deadline: Instant,
+) -> TaskFfi {
     loop {
         let task = service.get_task(params.clone()).unwrap();
         if task.status == status.code() {
@@ -129,7 +142,11 @@ fn http_scheduler_starts_pauses_and_resumes_without_overwriting_files() {
     let active = wait_status(&service, &params, Status::Downloading);
     assert_eq!(requests.load(Ordering::Relaxed), 1);
     // 模拟切网前 App 尚未领取的 HTTP 进度。
-    let key = service.lock_manager().operation_key(&params).unwrap();
+    let key = service
+        .lock_manager()
+        .unwrap()
+        .operation_key(&params)
+        .unwrap();
     service
         .events
         .delivery
@@ -392,8 +409,9 @@ fn download_magnet(conflict: bool) {
     let web = TcpListener::bind("127.0.0.1:0").unwrap();
     web.set_nonblocking(true).unwrap();
     let web_seed = web.local_addr().unwrap();
+    // Web Seed 需要等待元数据、文件校验和重名移盘全部结束，与任务共享截止时间。
+    let deadline = Instant::now() + Duration::from_secs(30);
     let web_server = thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(6);
         while Instant::now() < deadline {
             if let Ok((mut stream, _)) = web.accept() {
                 stream.set_nonblocking(false).unwrap();
@@ -421,7 +439,6 @@ fn download_magnet(conflict: bool) {
         panic!("未收到 Web Seed 正文请求");
     });
     let server = thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(6);
         let mut stream = loop {
             match listener.accept() {
                 Ok((stream, _)) => break stream,
@@ -504,7 +521,7 @@ fn download_magnet(conflict: bool) {
         ..TaskParams::default()
     };
     service.add_task(params.clone()).unwrap();
-    let completed = wait_status(&service, &params, Status::Completed);
+    let completed = wait_until(&service, &params, Status::Completed, deadline);
     let path = directory.join(if conflict {
         "payload (1)/payload.bin"
     } else {
@@ -528,4 +545,244 @@ fn send_peer_message(stream: &mut TcpStream, message: &[u8]) {
         .write_all(&(message.len() as u32).to_be_bytes())
         .unwrap();
     stream.write_all(message).unwrap();
+}
+
+#[test]
+fn poisoned_manager_rejects_new_tasks_and_shuts_down() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = Config {
+        client_id: "test".into(),
+        document_path: temp.path().into(),
+        max_concurrent_downloads: 1,
+        seed_ratio_limit: 0,
+        dl_rate_limit: 0,
+        max_retries: 0,
+        network_type: 1,
+        allow_mobile_data: false,
+    };
+    let service = Service::start(config.clone(), |_| CString::default()).unwrap();
+    let manager = service.manager.clone();
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _lock = manager.lock().unwrap();
+        panic!("模拟持锁异常");
+    }));
+    assert!(matches!(
+        service.add_task(TaskParams::default()),
+        Err(TaskError::Service(_))
+    ));
+    drop(manager);
+    drop(service);
+    let restarted = Service::start(config, |_| CString::default()).unwrap();
+    assert!(restarted.list_tasks().unwrap().is_empty());
+}
+
+fn http_fixture(root: &std::path::Path, url: &str) -> (Config, TaskParams) {
+    let config = Config {
+        client_id: "local".into(),
+        document_path: root.into(),
+        max_concurrent_downloads: 1,
+        seed_ratio_limit: 0,
+        dl_rate_limit: 0,
+        max_retries: 0,
+        network_type: 1,
+        allow_mobile_data: false,
+    };
+    let params = TaskParams {
+        app_id: config.client_id.clone(),
+        save_path: Some(root.join("download")),
+        protocol: Some(Protocol::Http),
+        task_id: Some(url.to_owned()),
+        ..TaskParams::default()
+    };
+    (config, params)
+}
+
+#[test]
+fn equivalent_http_urls_share_identity_across_operations_and_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut config, params) = http_fixture(tmp.path(), "https://EXAMPLE.com:443/中文.zip");
+    config.network_type = 2;
+    let canonical = "https://example.com/%E4%B8%AD%E6%96%87.zip";
+    let normalized = TaskParams {
+        task_id: Some(canonical.into()),
+        ..params.clone()
+    };
+    let service = Service::start(config.clone(), |_| CString::default()).unwrap();
+    service.add_task(params.clone()).unwrap();
+    service.add_task(normalized.clone()).unwrap();
+    assert_eq!(service.list_tasks().unwrap().len(), 1);
+    service.pause_task(params.clone()).unwrap();
+    assert_eq!(
+        service.get_task(normalized.clone()).unwrap().status,
+        Status::Paused.code()
+    );
+    drop(service);
+    let service = Service::start(config, |_| CString::default()).unwrap();
+    service.resume_task(normalized).unwrap();
+    assert_eq!(service.get_task(params.clone()).unwrap().task_id, canonical);
+    service.delete_task(params).unwrap();
+    assert!(service.list_tasks().unwrap().is_empty());
+}
+
+/// 每次连接只响应一次，明确验证探测、首次请求以及恢复请求的区间。
+fn range_response(listener: &TcpListener, first: usize, last: usize, data: &[u8]) -> TcpStream {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut socket = loop {
+        match listener.accept() {
+            Ok((socket, _)) => break socket,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(Instant::now() < deadline, "未收到区间请求 {first}..={last}");
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("{e}"),
+        }
+    };
+    socket.set_nonblocking(false).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let range = BufReader::new(&socket)
+        .lines()
+        .map_while(Result::ok)
+        .take_while(|line| !line.is_empty())
+        .map(|l| l.to_ascii_lowercase())
+        .find(|l| l.starts_with("range:"))
+        .unwrap();
+    assert_eq!(range, format!("range: bytes={first}-{last}"));
+    write!(socket,"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {first}-{last}/12\r\nETag: \"test\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",last-first+1).unwrap();
+    socket.write_all(data).unwrap();
+    socket
+}
+
+#[test]
+fn live_checkpoint_survives_network_failure_and_restart() {
+    let temp = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}/data.bin", listener.local_addr().unwrap());
+    let (config, params) = http_fixture(temp.path(), &url);
+    let (disconnect, wait) = mpsc::channel();
+    let server = thread::spawn(move || {
+        drop(range_response(&listener, 0, 0, b"a"));
+        let mut interrupted = range_response(&listener, 0, 11, b"abcdef");
+        wait.recv_timeout(Duration::from_secs(20)).unwrap();
+        // 最后两个字节尚未到下一个同步周期，由异常收尾保存。
+        interrupted.write_all(b"gh").unwrap();
+        drop(interrupted);
+        drop(range_response(&listener, 0, 0, b"a"));
+        drop(range_response(&listener, 8, 11, b"ijkl"));
+    });
+    let service = Service::start(config.clone(), |_| CString::default()).unwrap();
+    service.add_task(params.clone()).unwrap();
+    let key = TaskKey::new("local", Protocol::Http, &url);
+    let store = crate::storage::TaskStore::open(&config.work_dir().unwrap().join("db")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(16);
+    loop {
+        if let Some(task) = store.find_task(&key).unwrap()
+            && task.total_done == 6
+        {
+            assert_eq!(task.status, Status::Downloading);
+            assert_eq!(task.http_checkpoint().unwrap().bytes(), 6);
+            break;
+        }
+        assert!(Instant::now() < deadline, "未在下载中持久化断点");
+        thread::sleep(Duration::from_millis(50));
+    }
+    drop(store);
+    disconnect.send(()).unwrap();
+    let failed = wait_status(&service, &params, Status::Error);
+    assert_eq!(failed.downloaded, 8);
+    drop(service);
+    let service = Service::start(config, |_| CString::default()).unwrap();
+    assert_eq!(service.get_task(params.clone()).unwrap().downloaded, 8);
+    service.resume_task(params.clone()).unwrap();
+    let completed = wait_status(&service, &params, Status::Completed);
+    assert_eq!(completed.downloaded, 12);
+    assert_eq!(
+        fs::read(completed.files[0].full_path.as_ref().unwrap()).unwrap(),
+        b"abcdefghijkl"
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn startup_trusts_committed_ranges_not_file_length_or_ui_bytes() {
+    use crate::{
+        http::Checkpoint,
+        storage::TaskStore,
+        task::{Task, TaskFile},
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}/data.bin", listener.local_addr().unwrap());
+    let (mut config, params) = http_fixture(tmp.path(), &url);
+    config.network_type = 2;
+    let db = config.work_dir().unwrap().join("db");
+    let path = params.save_path.as_ref().unwrap().join("data.bin");
+    fs::create_dir_all(&db).unwrap();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    // 模拟非正常退出，文件已有最终长度，中部仍有未提交的数据。
+    fs::write(&path, b"abcdXXXXijkl").unwrap();
+    let mut task = Task::draft(&params, Protocol::Http, url.clone(), "data.bin".into());
+    task.save_path = params.save_path.clone().unwrap();
+    task.files.push(TaskFile {
+        index: 0,
+        relative_path: "data.bin".into(),
+        size: Some(12),
+        selected: true,
+        segments: None,
+    });
+    task.transition(Status::Downloading);
+    task.total_done = 11;
+    task.update_http_segments(Some(&Checkpoint {
+        path: path.clone(),
+        url,
+        etag: b"\"test\"".to_vec(),
+        size: 12,
+        ranges: vec![0..4, 8..12],
+    }));
+    TaskStore::open(&db).unwrap().save(&task).unwrap();
+
+    let service = Service::start(config.clone(), |_| CString::default()).unwrap();
+    let queued = service.get_task(params.clone()).unwrap();
+    assert_eq!(
+        (queued.status, queued.downloaded),
+        (Status::Queued.code(), 8)
+    );
+    let server = thread::spawn(move || {
+        drop(range_response(&listener, 0, 0, b"a"));
+        drop(range_response(&listener, 4, 7, b"efgh"));
+    });
+    config.network_type = 1;
+    service.configure(config).unwrap();
+    let completed = wait_status(&service, &params, Status::Completed);
+    assert_eq!(completed.downloaded, 12);
+    assert_eq!(fs::read(path).unwrap(), b"abcdefghijkl");
+    server.join().unwrap();
+}
+
+#[test]
+fn adding_urls_preserves_signed_queries_and_rejects_invalid_sources() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut config, mut params) = http_fixture(tmp.path(), "");
+    config.network_type = 2;
+    let service = Service::start(config, |_| CString::default()).unwrap();
+    for invalid in [
+        "",
+        "relative/file",
+        "file:///tmp/file",
+        "ftp://example.org/file",
+    ] {
+        params.task_id = Some(invalid.into());
+        assert!(service.add_task(params.clone()).is_err());
+    }
+    assert!(service.list_tasks().unwrap().is_empty());
+    for query in ["?a=1&sig=A%2Fb+3", "?sig=A%2Fb+3&a=1", "?a=2&sig=A%2Fb+3"] {
+        params.task_id = Some(format!("HTTPS://EXAMPLE.ORG:443/f{query}"));
+        service.add_task(params.clone()).unwrap();
+        let listed = service.get_task(params.clone()).unwrap();
+        assert_eq!(listed.task_id, format!("https://example.org/f{query}"));
+    }
+    assert_eq!(service.list_tasks().unwrap().len(), 3);
 }

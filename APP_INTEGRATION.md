@@ -8,7 +8,7 @@
 业务入参和返回值均为 NUL 结尾的 UTF-8 JSON。响应统一包含 `code`、`msg` 和 `data`。非零 `code` 表示失败，此时 `data` 为 null。
 
 - `init` 和 `set_config` 接收配置对象，字段为 `client_id`、`document_path`、`max_concurrent_downloads`、`dl_rate_limit`、`seed_ratio_limit`、`max_retries`、`network_type` 和 `allow_mobile_data`。
-- `add_task`、`pause_task`、`resume_task`、`delete_task`、`get_task`、`parse_task` 接收任务参数对象。添加任务必须提供绝对目录 `save_path`。其余字段为 `app_id`、`protocol`、`task_id`、`magnet_url`、`torrent_path`、`file_selection` 和 `delete_files`。协议值为 `http` 或 `torrent`，也可缺省，由 Rust 根据参数推断。HTTP 的任务标识为原始 URL，BT 为 infohash。缺省或 null 的 `file_selection` 保留选择，空数组表示全选。
+- `add_task`、`pause_task`、`resume_task`、`delete_task`、`get_task`、`parse_task` 接收任务参数对象。添加任务必须提供绝对目录 `save_path`。其余字段为 `app_id`、`protocol`、`task_id`、`magnet_url`、`torrent_path`、`file_selection` 和 `delete_files`。协议值为 `http` 或 `torrent`，也可缺省，由 Rust 根据参数推断。HTTP 的任务标识为解析后的 URL（例如主机名转为小写、移除默认端口），不会替换成重定向后的地址。BT 使用 infohash。后续操作请使用任务列表或回调返回的原样 task_id。缺省或 null 的 `file_selection` 保留选择，空数组表示全选。
 - 添加、暂停、继续和删除成功时 `data` 为 null。任务列表、变更事件和文件列表的 `data` 是数组。任务详情的 `data` 直接返回任务对象，文件放在任务的 `files` 字段中。解析结果返回包含 `task_id`、`name`、`total_size`、`supports_range` 和 `files` 的对象。磁力预览命中已验证的归档种子时，`torrent_path` 返回该文件的绝对路径，App 可以按种子文件添加。
 - `list_tasks` 返回所有 App 的任务，保留的参数可传 null。`get_files` 接收含 `directory` 的对象。
 - Flutter 用 `NativeCallable.listener` 注册异步回调。Service 直接推送批次 ID 与 JSON 指针。待推送批次按 App、协议和任务 ID 合并，只保留各任务的最新快照，包含删除标记。批次内任务无固定顺序。Dart 调用 `claim_task_event` 确认批次仍有效，确认成功后用返回的同一地址复制 JSON，再通过 `release_task_result` 释放。退出时先取消订阅，Service 会释放未确认批次。
